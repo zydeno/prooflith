@@ -1,0 +1,8 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:textSize="11sp" android:textColor="@color/text" android:background="@color/paper"/>
+    <ImageButton android:layout_width="40dp" android:layout_height="48dp"/>
+    <ImageView android:layout_width="48dp" android:layout_height="48dp"/>
+</LinearLayout>

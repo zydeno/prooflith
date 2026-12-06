@@ -1,0 +1,23 @@
+:root {
+  --foreground: #777;
+  --space-1: 4px;
+  --space-2: 8px;
+}
+.card {
+  color: var(--foreground);
+  background-color: #fff;
+  width: 360px;
+  padding: 7px;
+}
+button:focus { outline: none; }
+button { width: 40px; }
+.title { white-space: nowrap; }
+.visually-hidden { width: 400px; white-space: nowrap; }
+.sr-only { white-space: nowrap; }
+.hero { background: url(hero.jpg); color: #777; background-color: #fff; }
+.spinner { animation: spin 300ms linear; }
+.one { fill: #abc; }
+.two { fill: #aabbcc; }
+.three { fill: #abc; }
+.four { fill: #abc; }
+.five { fill: #abc; }

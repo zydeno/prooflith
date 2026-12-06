@@ -1,0 +1,40 @@
+{
+  "rules_version": "1.0.4",
+  "defects": [
+    ["FOCUS", "high", "web/audit.css", 12, "outline: none"],
+    ["FONT", "high", "web/index.html", 3, "Viewport declares user-scalable=no"],
+    ["CONTRAST", "medium", "android/res/layout/main.xml", 4, "4.48:1 (#FF777777 on #FFFFFFFF, required 4.5:1)"],
+    ["FONT", "medium", "android/res/layout/main.xml", 4, "textSize: 11sp (target 12sp)"],
+    ["LABEL", "medium", "android/res/layout/main.xml", 6, "<ImageButton> has no contentDescription"],
+    ["TOUCH", "medium", "android/res/layout/main.xml", 6, "Declared width 40dp (target 48dp)"],
+    ["ALT", "medium", "android/res/layout/main.xml", 7, "<ImageView> has no contentDescription"],
+    ["FONT", "medium", "web/Caption.vue", 3, "font-size: 11px (target 12px)"],
+    ["LABEL", "medium", "web/Search.tsx", 2, "<input> has no associated label"],
+    ["CONTRAST", "medium", "web/audit.css", 7, "4.48:1 (#777 on #fff, required 4.5:1)"],
+    ["OVERFLOW", "medium", "web/audit.css", 9, "Fixed width 360px; viewport 320px"],
+    ["TOUCH", "medium", "web/audit.css", 13, "Declared width 40px (target 44px)"],
+    ["MOTION", "medium", "web/audit.css", 18, "animation: spin 300ms linear; no reduced-motion media rule found"],
+    ["ALT", "medium", "web/index.html", 5, "<img> has no alt"],
+    ["LABEL", "medium", "web/index.html", 6, "Button has no source text or accessible name"],
+    ["DARK", "low", "android/res/values/colors.xml", 2, "Explicit colors; no night-qualified colors or layouts found"],
+    ["STATES", "low", "web/List.jsx", 2, "No local markers for loading, empty, error (heuristic)"],
+    ["FONT", "low", "web/Note.svelte", 3, "Primary text font-size: 16px"],
+    ["DARK", "low", "web/audit.css", 7, "Explicit colors; no dark media rules or dark token selector found"],
+    ["TOKENS", "low", "web/audit.css", 10, "padding: 7px; outside the declared spacing scale"],
+    ["OVERFLOW", "low", "web/audit.css", 14, "white-space: nowrap; no ellipsis"],
+    ["TOKENS", "low", "web/audit.css", 19, "Color #abc appears 5 times as a literal"]
+  ],
+  "clean": [],
+  "image_not_checked": {"code": "CONTRAST", "file": "web/audit.css", "line": 17},
+  "review": {
+    "2_background": {"contrast": [1, 3, 5, 6, 8, 9], "not_checked": [7, 10]},
+    "4_values": {"contrast": [4], "not_checked": [2, 3]},
+    "5_color": {"valid_red": [0.39215686274509803, 0, 0, 1], "not_checked": [1, 2, 6]},
+    "6_focus": {"focus": [1, 2, 9, 11], "not_checked": [3, 5]},
+    "7_motion": {"motion": [[1, "animation"], [1, "transition"], [3, "transition-duration"], [7, "animation"]], "not_checked": [5, 9]},
+    "8_touch": {"touch": [3, 4]},
+    "9_overflow": {"overflow": [[2, "Fixed width 900px; viewport 768px"], [8, "Fixed width 480px; viewport 320px"]], "not_checked": [7]},
+    "10_names": {"label": [2, 4], "not_checked": [7, 8, 9]},
+    "11_android": {"night_contrast": 21.0, "unsupported_not_checked": [1]}
+  }
+}

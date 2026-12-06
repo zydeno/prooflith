@@ -1,0 +1,21 @@
+:root {
+  --text: #222;
+  --surface: #fff;
+  --space-small: 4px;
+  --space-large: 8px;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --text: #eee; --surface: #222; }
+}
+.card { color: var(--text); background: var(--surface); width: 380px; max-width: 100%; padding: var(--space-large); }
+body { font-size: 1rem; }
+.action { width: 44px; height: 44px; outline: 0; animation: pulse 150ms; }
+.action:focus-visible { outline: 2px solid currentColor; }
+@media (prefers-reduced-motion: reduce) {
+  .action { animation: none; }
+}
+.sr-only { white-space: nowrap; }
+.visually-hidden { white-space: nowrap; width: 401px; }
+.ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.large { color: #888; background: #fff; font-size: 24px; }
+.alpha { color: rgba(0, 0, 0, 0.8); background-color: #fff; }

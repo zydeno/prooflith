@@ -1,0 +1,6 @@
+interface:
+  display_name: "Prooflith Audit"
+  short_description: "Verify UI findings with source evidence"
+  default_prompt: "Use $prooflith-audit to audit this interface and report verified source findings and coverage gaps."
+policy:
+  allow_implicit_invocation: true

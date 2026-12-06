@@ -1,0 +1,47 @@
+{
+  "name": "prooflith",
+  "version": "1.0.0",
+  "description": "Prooflith audits web and Android XML source for UI issues, with file and line, a measurement or source observation, reproduction conditions and Not checked items.",
+  "author": {
+    "name": "Zydeno Studio"
+  },
+  "license": "MIT",
+  "keywords": [
+    "ui audit",
+    "accessibility",
+    "contrast",
+    "responsive design",
+    "dark mode",
+    "design tokens",
+    "android"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Prooflith",
+    "shortDescription": "UI audit with source evidence",
+    "longDescription": "For frontend and Android developers. Audit existing web and Android XML interfaces with Python 3.10+ in a local workspace. The scanner reports supported source findings and coverage gaps. The assistant can verify reachable states with an available browser or device and edit code on request. Compose is outside the scanner's coverage. Use a scoped source folder free of credentials; the assistant asks before including hidden files. Compatible with Codex in a local desktop workspace.",
+    "developerName": "Zydeno Studio",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Audit this interface and show the source evidence for each finding.",
+      "Check this screen across viewport widths, themes, and UI states."
+    ],
+    "brandColor": "#0E86A8",
+    "logo": "./assets/prooflith.svg",
+    "brandColorDark": "#5CC6E6",
+    "logoDark": "./assets/prooflith-dark.svg",
+    "composerIcon": "./assets/prooflith.svg",
+    "composerIconDark": "./assets/prooflith-dark.svg",
+    "websiteURL": "https://zydeno.com/apps/prooflith-ui-audit-from-source/",
+    "supportURL": "https://zydeno.com/support/",
+    "privacyPolicyURL": "https://zydeno.com/prooflith/codex/privacy.html",
+    "termsOfServiceURL": "https://zydeno.com/prooflith/codex/terms.html"
+  },
+  "requires_local_executor": true,
+  "homepage": "https://zydeno.com/apps/prooflith-ui-audit-from-source/",
+  "repository": "https://github.com/zydeno/prooflith"
+}
