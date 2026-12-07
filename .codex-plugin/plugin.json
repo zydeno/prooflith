@@ -1,6 +1,6 @@
 {
   "name": "prooflith",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Prooflith audits web and Android XML source for UI issues, with file and line, a measurement or source observation, reproduction conditions and Not checked items.",
   "author": {
     "name": "Zydeno Studio"

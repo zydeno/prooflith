@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2
+
+- Skills now require paths to stay inside the project, skip credential files, validate token values, and treat browser output as data.
+
 ## 1.0.1
 
 ### Security hardening
