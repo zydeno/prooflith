@@ -5,8 +5,10 @@ import argparse
 from bisect import bisect_right
 from collections import ChainMap, defaultdict
 from colorsys import hls_to_rgb
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from html import unescape
+from itertools import islice
 import json
 from math import isfinite
 import os
@@ -14,10 +16,11 @@ from pathlib import Path
 import re
 import stat
 import sys
+from time import monotonic
 from xml.parsers import expat
 
 
-RULES_VERSION = "1.0.4"
+RULES_VERSION = "1.0.5"
 SEVERITY = {"low": 1, "medium": 2, "high": 3}
 IGNORED = {"node_modules", "build", "dist", "vendor"}
 SECRET_PREFIXES = (".env", "id_rsa", "id_ed25519", "credentials", "secrets")
@@ -25,23 +28,40 @@ SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx")
 SECRET_NAMES = {"keystore.properties", "local.properties", "google-services.json"}
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_SOURCE_FILES = 20_000
+MAX_SCAN_STEPS = 500_000
+MAX_SCAN_SECONDS = 60.0
+MAX_PARSE_STEPS = 100_000
+MAX_PARSE_SECONDS = 1.0
+MAX_CSS_NESTING = 32
+MAX_SELECTOR_LENGTH = 4096
+MAX_SELECTORS = 256
+MAX_DECLARATION_LENGTH = 8 * 1024
+MAX_AT_RULE_LENGTH = 4 * 1024
+MAX_REPORT_EXCERPT = 200
+MAX_REDACTION_LENGTH = 8 * 1024
 WEB = {".css", ".scss", ".html", ".htm", ".jsx", ".tsx", ".vue", ".svelte",
        ".jinja", ".jinja2", ".j2", ".twig", ".erb", ".blade"}
 SCRIPTS = {".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"}
 CSS = {".css", ".scss"}
-STYLE_REGION = re.compile(r"<style\b[^>]*>(.*?)</style\s*>", re.I | re.S)
-COMMENT = re.compile(r"/\*[\s\S]*?\*/")
 QUOTED = r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60'''
+# Consume escapes between strings so an escaped quote cannot repeatedly
+# restart a search for the end of an unterminated string.
+SCAN_QUOTES = r'''\\[\\'"\x60]|''' + QUOTED
+CSS_COMMENTS = re.compile(SCAN_QUOTES + r"|/\*", re.S)
+SCRIPT_COMMENTS = re.compile(SCAN_QUOTES + r"|/\*|//[^\n]*", re.S)
 SECRET_TOKEN = re.compile(
     r"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY-----"
     r"(?:(?:(?!-----)[\s\S])*-----END (?:[A-Z0-9-]+ )*PRIVATE KEY-----"
     r"|(?:[ \t]*\r?\n[A-Za-z0-9+/=]{16,})+)?"
-    r"|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,}|(?:ghp_|gho_|github_pat_)[A-Za-z0-9_]+"
+    r"|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,}|(?:ghp_|gho_|ghs_|ghr_|ghu_|github_pat_)[A-Za-z0-9_]+"
     r"|xox[baprs]-[A-Za-z0-9-]+|AIza[0-9A-Za-z_-]{35}"
+    r"|(?:sk_live_|rk_live_|sk_test_|glpat-|npm_|ya29\.)[A-Za-z0-9_-]+"
+    r"|SG\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|(?i:https://hooks\.slack(?:-gov)?\.com/services/)[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+"
     r"|eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"
 )
 SECRET_VALUE = re.compile(
-    r'''(?P<label>(?<![A-Za-z0-9])(?:api[_-]?key|key|token|secret|password|passwd|authorization)["'`]?
+    r'''(?P<label>(?<![A-Za-z0-9])(?:(?P<account_key>accountkey)|api[_-]?key|key|token|secret|password|passwd|authorization)["'`]?
         (?:[ \t]*[:=]\s*|[ \t]+)(?:(?:bearer|basic|token)[ \t]+)?)'''
     rf'''(?P<value>{QUOTED}|[^\s"'`,;<>{{}}\[\]()]+)''',
     re.I | re.S | re.X,
@@ -60,7 +80,7 @@ COLORS = {
 }
 SPACE_PROPERTY = re.compile(r"(?:margin|padding|gap|(?:row|column)-gap|inset)(?:-[a-z]+)*$")
 IMAGE = re.compile(r"(?:url|(?:repeating-)?(?:linear|radial|conic)-gradient|(?:-webkit-)?image-set|image|cross-fade)\s*\(", re.I)
-TOKEN_REF = re.compile(r"(?i:var)\(\s*(--[\w-]+)\s*(?:,\s*(.*))?\)|(\$[\w-]+)", re.S)
+TOKEN_REF = re.compile(r"(?i:var)\(\s*(--[\w-]+)\s*(?:,(.*))?\)|(\$[\w-]+)", re.S)
 NUMBERS = re.compile(rf"({WORD})(%)?", re.I)
 CSS_WHITESPACE = " \t\n\r\f"
 CSS_ESCAPE = r"\\(?:[0-9a-f]{1,6}(?:\r\n|[ \t\n\r\f])?|[^\n\r\f])"
@@ -70,9 +90,9 @@ SELECTOR_COMMA = re.compile(",")
 FUNCTIONAL_SELECTOR = re.compile(r":(?:has|is|where|not|nth-(?:last-)?child)\(", re.I)
 CUSTOM_NAME = rf"(?:[\w-]|{CSS_ESCAPE})+"
 PROPERTY_REGISTRATION = re.compile(rf"(?i:@property)\s+({CUSTOM_NAME})", re.I)
-TOKEN_USE = re.compile(QUOTED + rf"|(?<![\w-])(?:(?i:var)\(\s*({CUSTOM_NAME})|(\$[\w-]+))", re.I | re.S)
-PRIORITY_TOKEN = re.compile(QUOTED + rf"|{CSS_ESCAPE}|![ \t\n\r\f]*((?:[\w-]|{CSS_ESCAPE})+)[ \t\n\r\f]*\Z",
-                            re.I | re.S | re.ASCII)
+TOKEN_USE = re.compile(SCAN_QUOTES + rf"|(?<![\w-])(?:(?i:var)\(\s*({CUSTOM_NAME})|(\$[\w-]+))", re.I | re.S)
+PRIORITY_TOKEN = re.compile(QUOTED + rf"|{CSS_ESCAPE}|!", re.I | re.S | re.ASCII)
+PRIORITY_NAME = re.compile(CUSTOM_NAME, re.I | re.ASCII)
 
 
 def secret_filename(name):
@@ -80,12 +100,19 @@ def secret_filename(name):
     return name in SECRET_NAMES or name.startswith(SECRET_PREFIXES) or name.endswith(SECRET_SUFFIXES)
 
 
+def exceeds_byte_limit(value, limit):
+    return len(value) > limit or (not value.isascii() and len(value.encode("utf-8", "surrogatepass")) > limit)
+
+
 def redact(text):
+    if exceeds_byte_limit(text, MAX_REDACTION_LENGTH):
+        return "[REDACTED]"
+
     def replace_value(match):
         value = match["value"]
         quoted = value[0] in "\"'`"
         content = value[1:-1] if quoted else value
-        if len(content) < 16:
+        if len(content) < 16 and not match["account_key"]:
             return match[0]
         marker = f"{value[0]}[REDACTED]{value[-1]}" if quoted else "[REDACTED]"
         return match["label"] + marker
@@ -99,7 +126,11 @@ def redact_report(value):
     if isinstance(value, list):
         return [redact_report(item) for item in value]
     if isinstance(value, dict):
-        return {key: redact_report(item) for key, item in value.items()}
+        result = {key: redact_report(item) for key, item in value.items()}
+        for key in ("condition", "reason"):
+            if key in result and len(result[key]) > MAX_REPORT_EXCERPT:
+                result[key] = result[key][:MAX_REPORT_EXCERPT - 1] + "…"
+        return result
     return value
 
 
@@ -114,12 +145,31 @@ def css_unescape(value):
     return re.sub(CSS_ESCAPE, decode, value, flags=re.I | re.ASCII)
 
 
-def blank(match):
-    return re.sub(r"[^\n]", " ", match.group())
+def blank(text):
+    return re.sub(r"[^\n]+", lambda match: " " * len(match[0]), text)
 
 
-def quoted_comments(text):
-    return re.sub(QUOTED + r"|/\*[\s\S]*?\*/", lambda m: blank(m) if m[0].startswith("/*") else m[0], text, flags=re.S)
+def without_block_comments(source, text, offset, *, line_comments=False):
+    pattern = SCRIPT_COMMENTS if line_comments else CSS_COMMENTS
+    parts = []
+    start = cursor = 0
+    while match := pattern.search(text, cursor):
+        source.step()
+        cursor = match.end()
+        if match[0] == "/*":
+            end = text.find("*/", cursor)
+            if end < 0:
+                source.note("Unterminated block comment. The rest of the region was treated as a comment.",
+                            offset + match.start())
+                cursor = len(text)
+            else:
+                cursor = end + 2
+        elif not match[0].startswith("//"):
+            continue
+        parts.extend((text[start:match.start()], blank(text[match.start():cursor])))
+        start = cursor
+    parts.append(text[start:])
+    return "".join(parts)
 
 
 def linked(info):
@@ -182,9 +232,13 @@ def read_source(root, path, *, include_hidden=False):
     path.resolve(strict=True).relative_to(root)
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("source is not a regular file")
+    if info.st_nlink > 1:
+        raise ValueError("file has multiple hard links")
     if info.st_size > MAX_SOURCE_BYTES:
         raise ValueError(f"file exceeds the {MAX_SOURCE_BYTES:,}-byte limit")
     with path.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_nlink > 1:
+            raise ValueError("file has multiple hard links")
         content = stream.read(MAX_SOURCE_BYTES + 1)
     if len(content) > MAX_SOURCE_BYTES:
         raise ValueError(f"file exceeds the {MAX_SOURCE_BYTES:,}-byte limit")
@@ -202,11 +256,32 @@ def android_resource(relative, root_is_res=False):
     )
 
 
+class ScanBudgetExceeded(Exception):
+    pass
+
+
+class ScanBudget:
+    def __init__(self):
+        self.deadline = monotonic() + MAX_SCAN_SECONDS
+        self.remaining = MAX_SCAN_STEPS
+        self.files_scanned = 0
+
+    def step(self, count=1):
+        self.remaining -= count
+        if self.remaining < 0 or monotonic() >= self.deadline:
+            raise ScanBudgetExceeded
+
+
 @dataclass
 class Source:
     file: str
     text: str
     lines: list = field(init=False)
+    notes: set = field(default_factory=set, init=False)
+    _steps: int = field(default=0, init=False, repr=False)
+    _elapsed: float = field(default=0.0, init=False, repr=False)
+    _deadline: float = field(default=float("inf"), init=False, repr=False)
+    budget: ScanBudget = field(default=None, repr=False)
 
     def __post_init__(self):
         self.lines = [m.start() for m in re.finditer("\n", self.text)]
@@ -214,8 +289,53 @@ class Source:
     def line(self, offset):
         return bisect_right(self.lines, offset - 1) + 1
 
+    def note(self, reason, offset):
+        self.notes.add((reason, self.line(offset)))
 
-def load_sources(root, report, *, include_hidden=False):
+    def step(self, count=1):
+        if self.budget is not None:
+            self.budget.step(count)
+        self._steps += count
+        if self._steps > MAX_PARSE_STEPS or monotonic() >= self._deadline:
+            raise IncompleteSource("Per-file processing budget exceeded.")
+
+    @contextmanager
+    def timing(self):
+        started = monotonic()
+        self._deadline = started + MAX_PARSE_SECONDS - self._elapsed
+        try:
+            self.step(0)
+            yield
+            self.step(0)
+        finally:
+            self._elapsed += monotonic() - started
+            self._deadline = float("inf")
+
+
+class IncompleteSource(Exception):
+    def __init__(self, reason, offset=None):
+        super().__init__(reason)
+        self.offset = offset
+
+
+def check_source(source, report, operation, *args, **kwargs):
+    try:
+        with source.timing():
+            return operation(source, *args, **kwargs)
+    except IncompleteSource as error:
+        line = source.line(error.offset) if error.offset is not None else None
+        report.skip("SOURCE", str(error), source.file, line)
+    except ScanBudgetExceeded:
+        raise
+    except Exception:
+        report.skip("SOURCE", "File could not be analyzed because of an unexpected error.", source.file)
+    finally:
+        for reason, line in source.notes:
+            report.skip("SOURCE", reason, source.file, line)
+        source.notes.clear()
+
+
+def load_sources(root, report, *, budget, include_hidden=False):
     sources = []
     attempted = 0
     if not include_hidden and hidden_path(root.name, root.lstat()):
@@ -227,9 +347,11 @@ def load_sources(root, report, *, include_hidden=False):
         report.skip("SOURCE", "Directory could not be read.", path.relative_to(root).as_posix())
 
     for directory, dirs, names in os.walk(root, followlinks=False, onerror=walk_error):
+        budget.step(1 + len(dirs) + len(names))
         current = Path(directory)
         safe_dirs = []
         for name in sorted(dirs):
+            budget.step()
             if name.casefold() in IGNORED:
                 continue
             child = current / name
@@ -247,6 +369,7 @@ def load_sources(root, report, *, include_hidden=False):
             safe_dirs.append(name)
         dirs[:] = safe_dirs
         for name in sorted(names):
+            budget.step()
             path = current / name
             relative = path.relative_to(root)
             if secret_filename(name):
@@ -264,13 +387,21 @@ def load_sources(root, report, *, include_hidden=False):
                 return sources
             attempted += 1
             try:
-                sources.append(Source(relative.as_posix(), read_source(root, path, include_hidden=include_hidden)))
+                content = read_source(root, path, include_hidden=include_hidden)
+                # Account for retained source text and its line index before allocation.
+                budget.step(len(content) // 256 + content.count("\n") // 8)
+                sources.append(Source(relative.as_posix(), content, budget=budget))
+                budget.files_scanned += 1
+            except ScanBudgetExceeded:
+                raise
             except UnicodeError:
                 report.skip("SOURCE", "File omitted because it could not be decoded as UTF-8.", relative.as_posix())
             except ValueError as error:
                 report.skip("SOURCE", f"File omitted ({error}).", relative.as_posix())
             except OSError:
                 report.skip("SOURCE", "File could not be read.", relative.as_posix())
+            except Exception:
+                report.skip("SOURCE", "File could not be analyzed because of an unexpected error.", relative.as_posix())
     return sources
 
 
@@ -304,6 +435,12 @@ class Report:
             self._skip_keys.add(key)
             self.not_checked.append(entry)
 
+    def extend(self, other):
+        for finding in other.findings:
+            self.add(**finding)
+        for entry in other.not_checked:
+            self.skip(**entry)
+
 
 @dataclass
 class Declaration:
@@ -330,9 +467,16 @@ class Rule:
 
 
 def declaration_priority(value):
-    for token in PRIORITY_TOKEN.finditer(value):
-        if token[1] and css_unescape(token[1]).lower() == "important":
-            return value[:token.start()].rstrip(CSS_WHITESPACE), True
+    if "!" in value:
+        last = None
+        for token in PRIORITY_TOKEN.finditer(value):
+            if token[0] == "!":
+                last = token
+        if last:
+            tail = value[last.end():].lstrip(CSS_WHITESPACE)
+            name = PRIORITY_NAME.match(tail)
+            if name and not tail[name.end():].strip(CSS_WHITESPACE) and css_unescape(name[0]).lower() == "important":
+                return value[:last.start()].rstrip(CSS_WHITESPACE), True
     return value, False
 
 
@@ -347,20 +491,58 @@ def declaration_cascade(declarations, shorthands=None):
 
 
 def declaration(source, statement, offset):
-    match = re.fullmatch(r"\s*([$\w-]+)\s*:\s*(.*?)\s*", statement, re.S)
-    if match and match[2]:
-        name = match[1] if match[1].startswith(("--", "$")) else match[1].lower()
-        return Declaration(name, match[2], source.line(offset + match.start(1)))
+    content = statement.lstrip()
+    location = offset + len(statement) - len(content)
+    content = content.rstrip()
+    if content.startswith("@") and exceeds_byte_limit(content, MAX_AT_RULE_LENGTH):
+        raise IncompleteSource("CSS at-rule prelude length limit exceeded.", location)
+    if exceeds_byte_limit(content, MAX_DECLARATION_LENGTH):
+        raise IncompleteSource("CSS declaration length limit exceeded.", location)
+    name, separator, value = content.partition(":")
+    name, value = name.rstrip(), value.strip()
+    if separator and value and re.fullmatch(r"[$\w-]+", name):
+        name = name if name.startswith(("--", "$")) else name.lower()
+        return Declaration(name, value, source.line(location))
     return None
 
 
+def checked_selectors(selector, offset):
+    if len(selector) > MAX_SELECTOR_LENGTH:
+        raise IncompleteSource("CSS selector length limit exceeded.", offset)
+    parts = list(islice(split_selector_at(selector, SELECTOR_COMMA), MAX_SELECTORS + 1))
+    if len(parts) > MAX_SELECTORS:
+        raise IncompleteSource("CSS selector count limit exceeded.", offset)
+    return parts
+
+
+def expand_selectors(source, parent, children, offset):
+    parents = checked_selectors(parent, offset)
+    if len(parents) * len(children) > MAX_SELECTORS:
+        raise IncompleteSource("Nested CSS selector count limit exceeded.", offset)
+    expanded = []
+    length = 0
+    for outer in parents:
+        for inner in children:
+            source.step()
+            ampersands = inner.count("&")
+            length += (2 if expanded else 0) + (
+                len(inner) + ampersands * (len(outer) - 1) if ampersands else len(outer) + 1 + len(inner)
+            )
+            if length > MAX_SELECTOR_LENGTH:
+                raise IncompleteSource("Nested CSS selector length limit exceeded.", offset)
+            expanded.append(inner.replace("&", outer) if ampersands else f"{outer} {inner}")
+    return ", ".join(expanded)
+
+
 def css_rules(source, fragment, offset):
-    fragment = quoted_comments(fragment)
+    fragment = without_block_comments(source, fragment, offset,
+                                      line_comments=source.file.lower().endswith(".scss"))
     root = Rule(source.file, "", ())
     stack = [root]
     rules = [root]
     start = depth = 0
     for match in CSS_PART.finditer(fragment):
+        source.step()
         char = match[0]
         if char in ("(", "["):
             depth += 1
@@ -369,30 +551,38 @@ def css_rules(source, fragment, offset):
         elif depth or char not in ("{", "}", ";"):
             continue
         else:
-            statement = fragment[start:match.start()].strip()
+            raw_statement = fragment[start:match.start()]
+            statement = raw_statement.strip()
             parent = stack[-1]
             if char == "{":
+                if len(stack) > MAX_CSS_NESTING:
+                    raise IncompleteSource("CSS nesting depth limit exceeded.", offset + match.start())
+                location = offset + start + len(raw_statement) - len(raw_statement.lstrip())
+                is_context = statement.startswith("@")
+                if is_context and exceeds_byte_limit(statement, MAX_AT_RULE_LENGTH):
+                    raise IncompleteSource("CSS at-rule prelude length limit exceeded.", location)
+                if not is_context:
+                    selectors = checked_selectors(statement, location)
                 if parent.selector:
                     reason = "Nested CSS or SCSS requires the generated cascade."
                     parent.uncertainty = reason
-                    if statement.startswith("@"):
+                    if is_context:
                         child = Rule(source.file, parent.selector, (*parent.context, statement), uncertainty=reason)
                     else:
-                        selector = ", ".join(inner.replace("&", outer) if "&" in inner else f"{outer} {inner}"
-                                             for outer in split_selectors(parent.selector) for inner in split_selectors(statement))
+                        selector = expand_selectors(source, parent.selector, selectors, location)
                         child = Rule(source.file, selector, parent.context, uncertainty=reason)
-                elif statement.startswith("@"):
+                elif is_context:
                     child = Rule(source.file, parent.selector, (*parent.context, statement))
                 else:
                     child = Rule(source.file, statement, parent.context)
                 stack.append(child)
                 rules.append(child)
             else:
-                item = declaration(source, fragment[start:match.start()], offset + start)
+                item = declaration(source, raw_statement, offset + start)
                 if item:
                     parent.declarations.append(item)
                 elif re.match(r"@(?:import|use|forward)\b", statement, re.I):
-                    line = source.line(offset + start + len(fragment[start:match.start()]) - len(fragment[start:match.start()].lstrip()))
+                    line = source.line(offset + start + len(raw_statement) - len(raw_statement.lstrip()))
                     rules.append(Rule(source.file, "*", parent.context, [Declaration("@dependency", "", line)],
                                       uncertainty="Imported styles were not resolved."))
                 if char == "}" and len(stack) > 1:
@@ -404,7 +594,7 @@ def css_rules(source, fragment, offset):
     for rule in stack[1:]:
         rule.uncertainty = "Unclosed CSS block requires parser recovery."
     return [rule for rule in rules if rule.declarations or
-            rule.context and PROPERTY_REGISTRATION.fullmatch(rule.context[-1])]
+            rule.context and property_registration(rule.context[-1])]
 
 
 def selector_tokens(selector):
@@ -572,28 +762,39 @@ def token_references(value):
             for match in TOKEN_USE.finditer(value) if match[1] or match[2]}
 
 
-def registered_properties(rules):
+def property_registration(scope):
+    match = PROPERTY_REGISTRATION.match(scope)
+    if match and match.end() == len(scope):
+        return match[1]
+    return ""
+
+
+def registered_properties(rules, budget):
     registered = set()
     for rule in rules:
+        budget.step()
         for scope in rule.context:
-            match = PROPERTY_REGISTRATION.fullmatch(scope)
-            if match and (name := css_unescape(match[1])).startswith("--"):
+            raw = property_registration(scope)
+            if raw and (name := css_unescape(raw)).startswith("--"):
                 registered.add(name)
     return registered
 
 
-def token_dependents(rules, names):
+def token_dependents(rules, names, budget):
     if not names:
         return names
     consumers = defaultdict(set)
     for rule in rules:
         for item in rule.declarations:
+            budget.step()
             if item.name.startswith(("--", "$")):
                 for reference in token_references(item.value):
+                    budget.step()
                     consumers[reference].add(item.name)
     affected = set(names)
     pending = list(names)
     for name in pending:
+        budget.step(1 + len(consumers[name]))
         aliases = consumers[name] - affected
         pending.extend(aliases)
         affected.update(aliases)
@@ -609,7 +810,7 @@ def dimension(value, unit):
     return None
 
 
-CALC_PX = re.compile(rf"calc\(\s*({WORD}px)\s*((?:[ \t\r\n\f]+[+-][ \t\r\n\f]+{WORD}px)*)\s*\)", re.I | re.ASCII)
+CALC_PX = re.compile(rf"calc\(\s*({WORD}px)((?:[ \t\r\n\f]+[+-][ \t\r\n\f]+{WORD}px)*)\s*\)", re.I | re.ASCII)
 CALC_TERM = re.compile(rf"([+-])\s+({WORD}px)", re.I | re.ASCII)
 
 
@@ -646,19 +847,24 @@ def inspect_contrast(report, file, line, foreground, background, minimum, condit
                    f"Adjust the text or background to reach at least {minimum:.1f}:1.")
 
 
-TAG_PART = re.compile(QUOTED + r"|[{}<>]", re.S)
+TAG_PART = re.compile(SCAN_QUOTES + r"|[{}<>]", re.S)
 ATTR_NAME = re.compile(r"[^\s=/>{]+")
-TEMPLATE = re.compile(r"\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\}|\{#[\s\S]*?#\}|<%[\s\S]*?%>")
+ATTR_VALUE = re.compile(r"[^\s>]+")
+TEMPLATE = re.compile(r"\{\{|\{%|\{#|<%")
+TEMPLATE_END = {"{{": "}}", "{%": "%}", "{#": "#}", "<%": "%>"}
 TEMPLATE_MARKER = "\ue000"
-SCRIPT_REGION = re.compile(r"<script\b[^>]*>(.*?)</script\s*>", re.I | re.S)
-SCRIPT_COMMENTS = re.compile(QUOTED + r"|/\*[\s\S]*?\*/|//[^\n]*", re.S)
+RAW_OPEN = r"<(script|style)(?=[\s/>])"
+MARKUP_REGION = re.compile(r"<!--|" + RAW_OPEN, re.I)
+JSX_REGION = re.compile(r"<!--|\{\s*/\*|" + RAW_OPEN, re.I)
+JSX_COMMENT_END = re.compile(r"\s*\}")
+RAW_CLOSE = {tag: re.compile(rf"</{tag}\s*>", re.I) for tag in ("script", "style")}
 NAME_MUTATION = re.compile(r"aria-label(?:ledby)?|\.ariaLabel(?:ledByElements)?\b", re.I)
 FOCUS_MUTATION = re.compile(r"\b(?:classList|className|outline(?:Color|Width|Style)?|boxShadow)\b|"
                             r"\.focus\s*\(|setAttribute\s*\(\s*['\"](?:class|style|tabindex)['\"]", re.I)
-THEME_ATTRIBUTE = re.compile(QUOTED + r"|(\[\s*data-(?:theme|palette)(?=[\s~|^$*=\]]))", re.I | re.S)
+THEME_ATTRIBUTE = re.compile(SCAN_QUOTES + r"|(\[\s*data-(?:theme|palette)(?=[\s~|^$*=\]]))", re.I | re.S)
 THEME_NAME = r"(?:dark|midnight|night|theme)(?:mode|theme|dark|midnight|night)?"
 THEME_CLASS = re.compile(rf"(?:^|[-_]){THEME_NAME}(?:$|[-_])", re.I)
-SELECTOR_CLASS = re.compile(QUOTED + r"|\.([\w-]+)", re.S)
+SELECTOR_CLASS = re.compile(SCAN_QUOTES + r"|\.([\w-]+)", re.S)
 THEME_SCRIPT = re.compile(
     r"\bdataset\s*(?:\.\s*(?:theme|palette)\b|\[\s*['\"](?:theme|palette)['\"]\s*\])"
     r"|\b(?:setAttribute|toggleAttribute|removeAttribute)\s*\(\s*['\"]data-(?:theme|palette)['\"]"
@@ -672,7 +878,7 @@ HIDDEN_CLASS = re.compile(r"\.(?:visually[-_]?hidden|sr[-_]?only|screen[-_]?read
 CONTROL = re.compile(r"""(?:^|[\s>+~])(?:button|a)(?=$|[.#:\[\s>+~])|\[\s*role\s*=\s*['"]?button['"]?\s*\]""", re.I)
 DARK_SELECTOR = re.compile(r"""(?:\.dark(?:-mode|-theme)?(?![\w-])|\[\s*(?:data-(?:theme|mode|color-scheme)|color-scheme)\s*=\s*['"]?dark['"]?\s*\])""", re.I)
 DARK_MEDIA = re.compile(r"prefers-color-scheme\s*:\s*dark", re.I)
-REDUCED_MEDIA = re.compile(r"prefers-reduced-motion\s*(?::\s*reduce)?\s*\)", re.I)
+REDUCED_MEDIA = re.compile(r"prefers-reduced-motion(?:\s*:\s*reduce)?\s*\)", re.I)
 COLOR_PROPERTIES = {"color", "background", "background-color", "border-color", "outline-color", "fill", "stroke"}
 PSEUDO_DECORATION = re.compile(r"(?<!:):{1,2}(?:before|after)(?![\w-])", re.I)
 FOCUS_STATE = re.compile(r":focus(?:-visible|-within)?(?![\w-])", re.I)
@@ -680,7 +886,7 @@ BACKGROUND = {"background": ("background-color", "background-image")}
 OUTLINE = {"outline": ("outline-width", "outline-style", "outline-color")}
 OUTLINE_STYLES = set("none hidden auto dotted dashed solid double groove ridge inset outset".split())
 ALTERNATIVE_FOCUS = re.compile(r"(?:background|border|box-shadow|color|fill|stroke|text-decoration)(?:-|$)")
-CSS_GROUPS = re.compile(QUOTED + r"|[()]|[, \t\n\r\f]+", re.S)
+CSS_GROUPS = re.compile(SCAN_QUOTES + r"|[()]|[, \t\n\r\f]+", re.S)
 BACKGROUND_WORDS = set("none repeat no-repeat repeat-x repeat-y round space scroll fixed local left right top bottom center "
                        "cover contain auto border-box padding-box content-box /".split())
 
@@ -741,17 +947,15 @@ def background_values(cascade, palette):
     return fill, image
 
 
-def source_styles(source):
+def source_styles(source, regions=None):
     if Path(source.file).suffix.lower() in CSS:
-        fragment = source.text
-        if source.file.lower().endswith(".scss"):
-            pattern = QUOTED + r"|/\*[\s\S]*?\*/|//[^\n]*"
-            fragment = re.sub(pattern, lambda m: blank(m) if m[0].startswith("//") else m[0], fragment, flags=re.S)
-        return css_rules(source, fragment, 0)
-    markup = re.sub(r"<!--[\s\S]*?-->", blank, source.text)
-    return [replace(rule, component=(source.file.lower().endswith(".svelte") or
-                                    source.file.lower().endswith(".vue") and bool(re.search(r"\bscoped\b", match[0][:match.start(1) - match.start()]))))
-            for match in STYLE_REGION.finditer(markup) for rule in css_rules(source, match[1], match.start(1))]
+        return css_rules(source, source.text, 0)
+    if regions is None:
+        _, regions = markup_regions(source)
+    suffix = Path(source.file).suffix.lower()
+    return [replace(rule, component=(suffix == ".svelte" or suffix == ".vue" and bool(re.search(r"\bscoped\b", header))))
+            for tag, header, body, offset in regions if tag == "style"
+            for rule in css_rules(source, body, offset)]
 
 
 @dataclass
@@ -767,9 +971,10 @@ class Element:
     line: int = 0
 
 
-def tag_end(text, start):
+def tag_end(source, text, start):
     depth = 0
     for token in TAG_PART.finditer(text, start):
+        source.step()
         if token[0] == "{":
             depth += 1
         elif token[0] == "}":
@@ -779,7 +984,71 @@ def tag_end(text, start):
     return None
 
 
-def attribute_value(text, start, end):
+def markup_regions(source):
+    text = source.text
+    jsx = Path(source.file).suffix.lower() in {".jsx", ".tsx"}
+    pattern = JSX_REGION if jsx else MARKUP_REGION
+    parts = []
+    regions = []
+    start = cursor = 0
+    while match := pattern.search(text, cursor):
+        source.step()
+        if match[1]:
+            tag = match[1].lower()
+            end = tag_end(source, text, match.end())
+            if end is None:
+                raise IncompleteSource("Malformed tag; element parsing stopped.", match.start())
+            if jsx and text[end - 1] == "/":
+                cursor = end + 1
+                continue
+            close = RAW_CLOSE[tag].search(text, end + 1)
+            if not close:
+                raise IncompleteSource(f"Unterminated <{tag}> region; element parsing stopped.", match.start())
+            regions.append((tag, text[match.end():end], text[end + 1:close.start()], end + 1))
+            cursor = close.end()
+        else:
+            html = match[0] == "<!--"
+            closer = "-->" if html else "*/"
+            end = text.find(closer, match.end())
+            if end < 0:
+                kind = "HTML" if html else "JSX"
+                source.note(f"Unterminated {kind} comment. The rest of the file was treated as a comment.", match.start())
+                cursor = len(text)
+            else:
+                cursor = end + len(closer)
+                if not html:
+                    brace = JSX_COMMENT_END.match(text, cursor)
+                    if brace:
+                        cursor = brace.end()
+        parts.extend((text[start:match.start()], blank(text[match.start():cursor])))
+        start = cursor
+    parts.append(text[start:])
+    return "".join(parts), regions
+
+
+def mask_templates(source, text):
+    parts = []
+    missing = set()
+    start = cursor = 0
+    while match := TEMPLATE.search(text, cursor):
+        source.step()
+        opener = match[0]
+        cursor = match.end()
+        if opener in missing:
+            continue
+        end = text.find(TEMPLATE_END[opener], cursor)
+        if end < 0:
+            missing.add(opener)
+            continue
+        cursor = end + 2
+        parts.extend((text[start:match.start()], re.sub(r"[^\n]+", lambda part: TEMPLATE_MARKER * len(part[0]),
+                                                        text[match.start():cursor])))
+        start = cursor
+    parts.append(text[start:])
+    return "".join(parts)
+
+
+def attribute_value(source, text, start, end):
     char = text[start]
     if char in "\"'":
         token = TAG_PART.match(text, start, end)
@@ -788,24 +1057,29 @@ def attribute_value(text, start, end):
     if char == "{":
         depth = 0
         for token in TAG_PART.finditer(text, start, end):
+            source.step()
             if token[0] == "{":
                 depth += 1
             elif token[0] == "}":
                 depth -= 1
                 if depth == 0:
                     return text[start + 1:token.start()], start + 1, token.end(), True
-    match = re.match(r"[^\s>]+", text[start:end])
-    return match[0], start, start + len(match[0]), False
+        raise IncompleteSource("Unterminated attribute expression; element parsing stopped.", start)
+    match = ATTR_VALUE.match(text, start, end)
+    if not match:
+        raise IncompleteSource("Malformed attribute value; element parsing stopped.", start)
+    return match[0], start, match.end(), False
 
 
-def attributes(text, start, end):
+def attributes(source, text, start, end):
     values = {}
     while start < end:
+        source.step()
         if text[start].isspace() or text[start] == "/":
             start += 1
             continue
         if text[start] == "{":
-            value, offset, start, _ = attribute_value(text, start, end)
+            value, offset, start, _ = attribute_value(source, text, start, end)
             if value.lstrip().startswith("..."):
                 values["..."] = (value, offset, True)
             continue
@@ -823,30 +1097,30 @@ def attributes(text, start, end):
             while start < end and text[start].isspace():
                 start += 1
             if start < end:
-                value, offset, start, dynamic = attribute_value(text, start, end)
+                value, offset, start, dynamic = attribute_value(source, text, start, end)
         if name.startswith((":", "v-bind:")):
             name, dynamic = name.split(":", 1)[1], True
         values[name] = (value, offset, dynamic)
     return values
 
 
-def parse_elements(source):
-    text = re.sub(r"<!--[\s\S]*?-->", blank, source.text)
-    text = re.sub(r"<(script|style)\b[^>]*>[\s\S]*?</\1\s*>", blank, text, flags=re.I)
+def parse_elements(source, text=None):
+    if text is None:
+        text, _ = markup_regions(source)
     suffix = Path(source.file).suffix.lower()
     jsx = suffix in {".jsx", ".tsx"}
-    text = re.sub(r"\{\s*/\*[\s\S]*?\*/\s*\}", blank, text) if jsx else text
     if not jsx:
-        text = TEMPLATE.sub(lambda match: re.sub(r"[^\n]", TEMPLATE_MARKER, match[0]), text)
+        text = mask_templates(source, text)
     templated = TEMPLATE_MARKER in text
     elements = []
     stack = []
+    open_tags = defaultdict(list)
     cursor = 0
     while match := TAG.search(text, cursor):
-        end = tag_end(text, match.end())
+        source.step()
+        end = tag_end(source, text, match.end())
         if end is None:
-            cursor = match.end()
-            continue
+            raise IncompleteSource("Malformed tag; element parsing stopped.", match.start())
         if stack:
             stack[-1].text.append(text[cursor:match.start()])
         cursor = end + 1
@@ -854,13 +1128,13 @@ def parse_elements(source):
         if not jsx:
             tag = tag.lower()
         if text[match.start() + 1] == "/":
-            for index in range(len(stack) - 1, -1, -1):
-                if stack[index].tag == tag:
-                    del stack[index:]
-                    break
+            if open_tags.get(tag):
+                index = open_tags[tag][-1]
+                while len(stack) > index:
+                    open_tags[stack.pop().tag].pop()
             continue
         body_end = end - 1 if text[end - 1] == "/" else end
-        attrs = attributes(text, match.end(), body_end)
+        attrs = attributes(source, text, match.end(), body_end)
         attrs = {name: (value, offset, dynamic or TEMPLATE_MARKER in value or (suffix == ".svelte" and "{" in value))
                  for name, (value, offset, dynamic) in attrs.items()}
         for name in list(attrs):
@@ -874,6 +1148,7 @@ def parse_elements(source):
         if node.parent:
             node.parent.children.append(node)
         if tag not in VOID_TAGS and end == body_end:
+            open_tags[tag].append(len(stack))
             stack.append(node)
     return elements
 
@@ -901,14 +1176,15 @@ def visually_absent(props, palette):
                for name, values in masks.items())
 
 
-def inline_hidden(node, *, rendered=False):
+def inline_hidden(node, *, rendered=False, source=None, budget=None):
     if dynamic_attribute(node, "style"):
         return False
-    style = attr(node, "style")
+    style, offset, _ = node.attrs.get("style", ("", 0, False))
     if not style:
         return False
-    source = Source("inline", style)
-    styles = css_rules(source, style, 0)
+    if source is None:
+        source, offset = Source("inline", style, budget=budget), 0
+    styles = css_rules(source, style, offset)
     if not styles:
         return False
     props = styles[0].props
@@ -917,11 +1193,11 @@ def inline_hidden(node, *, rendered=False):
     return visually_absent(props, {})
 
 
-def hidden_element(node):
+def hidden_element(node, *, source=None, budget=None):
     return (
         (not dynamic_attribute(node, "aria-hidden") and attr(node, "aria-hidden").lower() == "true")
         or ("hidden" in node.attrs and not dynamic_attribute(node, "hidden"))
-        or inline_hidden(node)
+        or inline_hidden(node, source=source, budget=budget)
     )
 
 
@@ -933,7 +1209,9 @@ def inline_rule(source, node):
     rule = Rule(source.file, f"inline <{node.tag}>", (), tag=node.tag, attrs=node.attrs, element=node)
     if not dynamic:
         rule.declarations = [item for css in css_rules(source, value, offset) for item in css.declarations]
-    elif re.fullmatch(r"\s*\{[\s\S]*\}\s*", value):
+    elif exceeds_byte_limit(value, MAX_DECLARATION_LENGTH):
+        raise IncompleteSource("Dynamic inline style length limit exceeded.", offset)
+    elif (value := value.rstrip()).lstrip().startswith("{") and value.endswith("}"):
         pattern = re.compile(
             r"""[,{]\s*(['"]?)([\w-]+)\1\s*:\s*(?:"([^"]*)"|'([^']*)'|(-?\d+(?:\.\d+)?))\s*(?=[,}])"""
         )
@@ -943,7 +1221,7 @@ def inline_rule(source, node):
             if literal is None:
                 literal = match[5] if name in {"font-weight", "opacity", "line-height", "z-index"} else match[5] + "px"
             rule.declarations.append(Declaration(name, literal, source.line(offset + match.start(2))))
-        if "..." in value or len(rule.declarations) != len(re.findall(r"(?:^\s*\{|,)\s*[^,{}]+:", value)):
+        if "..." in value or len(rule.declarations) != len(re.findall(r"(?:^\s*\{|,)[^,{}]+:", value)):
             rule.uncertainty = "Dynamic or partially resolved inline style."
     return rule if rule.declarations else None
 
@@ -955,6 +1233,7 @@ def inspect_markup(source, elements, report, *, dynamic_names=False):
     has_dynamic_id = False
     has_dynamic_label = False
     for node in elements:
+        source.step()
         if dynamic_attribute(node, "id") or "..." in node.attrs:
             has_dynamic_id = True
         elif attr(node, "id"):
@@ -971,6 +1250,7 @@ def inspect_markup(source, elements, report, *, dynamic_names=False):
         return bool(unescape(attr(node, name)).strip())
 
     def accessible_name(node, *, content=False, include_hidden=False, follow_refs=True, ignored=None, depth=0):
+        source.step()
         # True is a static name, False is missing, None needs a rendered tree.
         if depth >= 64 or "..." in node.attrs:
             return None
@@ -985,7 +1265,8 @@ def inspect_markup(source, elements, report, *, dynamic_names=False):
                 if matches:
                     target = matches[0]
                     ancestor = target
-                    while ancestor and not hidden_element(ancestor):
+                    while ancestor and not hidden_element(ancestor, source=source):
+                        source.step()
                         if any(dynamic_attribute(ancestor, name) for name in ("aria-hidden", "hidden", "style")):
                             return None
                         ancestor = ancestor.parent
@@ -1014,7 +1295,8 @@ def inspect_markup(source, elements, report, *, dynamic_names=False):
             if unescape(text).strip():
                 return True
             for child in node.children:
-                if child is ignored or (not include_hidden and hidden_element(child)):
+                source.step()
+                if child is ignored or (not include_hidden and hidden_element(child, source=source)):
                     continue
                 child_name = accessible_name(child, content=True, include_hidden=include_hidden,
                                              follow_refs=follow_refs, ignored=ignored, depth=depth + 1)
@@ -1028,8 +1310,9 @@ def inspect_markup(source, elements, report, *, dynamic_names=False):
 
     hidden = set()
     for node in elements:
+        source.step()
         line = node.line
-        if hidden_element(node) or id(node.parent) in hidden:
+        if hidden_element(node, source=source) or id(node.parent) in hidden:
             hidden.add(id(node))
             continue
         context = f"When <{node.tag}> is rendered."
@@ -1043,6 +1326,7 @@ def inspect_markup(source, elements, report, *, dynamic_names=False):
         if node.tag in {"input", "select", "textarea"} and input_type not in {"hidden", "button", "submit", "reset", "image"}:
             parent = node.parent
             while parent and parent.tag != "label":
+                source.step()
                 parent = parent.parent
             if named is False:
                 attached = list(labels.get(unescape(attr(node, "id")), ())) if attr(node, "id") else []
@@ -1080,8 +1364,9 @@ def dark_rule(rule):
     return bool(DARK_SELECTOR.search(rule.selector) or any(DARK_MEDIA.search(scope) for scope in rule.context))
 
 
-def theme_selection(rules, elements):
+def theme_selection(rules, elements, budget):
     for rule in rules:
+        budget.step()
         if not rule.selector or rule.element:
             continue
         if any(match[1] for match in THEME_ATTRIBUTE.finditer(rule.selector)):
@@ -1093,6 +1378,7 @@ def theme_selection(rules, elements):
                                                            for match in SELECTOR_CLASS.finditer(compound)):
                     return rule.file, rule.declarations[0].line, "a theme class on html, body or :root"
     for node in elements:
+        budget.step()
         if any(name.removeprefix("v-bind:").removeprefix(":") in {"data-theme", "data-palette"} for name in node.attrs):
             return node.file, node.line, "a data-theme or data-palette attribute"
         if node.tag in {"html", "body"} and any(THEME_CLASS.search(name) for name in classes(node)):
@@ -1100,29 +1386,31 @@ def theme_selection(rules, elements):
     return None
 
 
-def global_tokens(rules):
-    base = defaultdict(set)
+def global_tokens(rules, props_by_rule, selectors_by_rule, budget):
+    base = defaultdict(lambda: defaultdict(set))
     dark = defaultdict(set)
-    for rule in rules:
+    for rule, props, selectors in zip(rules, props_by_rule, selectors_by_rule):
+        budget.step(1 + len(props))
         if rule.uncertainty or rule.component or unsupported_context(rule, "CONTRAST"):
             continue
-        selectors = split_selectors(rule.selector)
-        for item in rule.props.values():
+        is_dark = dark_rule(rule)
+        roots = [DARK_SELECTOR.sub("", selector).strip() for selector in selectors] if is_dark else []
+        is_dark_root = any(root in ("", ":root", "html", "body") for root in roots)
+        is_base_root = not rule.context and not is_dark and any(selector in (":root", "html", "body") for selector in selectors)
+        for item in props.values():
             if item.name.startswith("$") and not rule.context and not selectors:
-                base[(rule.file, item.name)].add(item.value)
+                base[rule.file][item.name].add(item.value)
             if not item.name.startswith("--"):
                 continue
-            for selector in selectors:
-                root = re.sub(DARK_SELECTOR, "", selector).strip()
-                if dark_rule(rule) and root in ("", ":root", "html", "body"):
-                    dark[("", item.name)].add(item.value)
-                elif not rule.context and selector in (":root", "html", "body"):
-                    base[("", item.name)].add(item.value)
+            if is_dark_root:
+                dark[item.name].add(item.value)
+            if is_base_root:
+                base[""][item.name].add(item.value)
 
     def unique(palette):
         return {key: next(iter(items)) if len(items) == 1 else None for key, items in palette.items()}
 
-    return unique(base), unique(dark)
+    return {file: unique(values) for file, values in base.items()}, unique(dark)
 
 
 def selector_tail(selector):
@@ -1141,7 +1429,7 @@ def visually_hidden(rule, selector, props):
                 and dimension(width.value, "px") in (0, 1) and dimension(height.value, "px") in (0, 1))
 
 
-def button_target(rule, selectors, controls):
+def button_target(rule, selectors, elements):
     if rule.tag:
         return rule.tag in {"a", "button"} or attr(rule, "role") == "button"
     for selector in selectors:
@@ -1151,7 +1439,7 @@ def button_target(rule, selectors, controls):
         if CONTROL.search(tail):
             return True
         names = set(re.findall(r"\.([\w-]+)", selector_surface(tail)))
-        if names and any(names <= known for known in controls):
+        if names and elements.has_control(names):
             return True
     return False
 
@@ -1166,7 +1454,8 @@ def outline_parts(rule, palette):
             parts = split_css(value)
             styles = [part for part in parts if part in OUTLINE_STYLES]
             widths = [part for part in parts if DIMENSION.fullmatch(part) or part in {"thin", "medium", "thick"}]
-            colors = [part for part in parts if part not in styles and part not in widths]
+            known = set(styles) | set(widths)
+            colors = [part for part in parts if part not in known]
             if value in {"initial", "unset"}:
                 value = {"outline-width": "medium", "outline-style": "none", "outline-color": "currentcolor"}[name]
             elif (any(len(terms) > 1 for terms in (styles, widths, colors)) or any(
@@ -1215,11 +1504,12 @@ def inspect_focus(rule, selectors, parts, focus, palette, elements, report, scop
     shadow_value = resolve_value(shadow.value, palette) if shadow else "none"
     ring = False
     for layer in split_css(shadow_value or "", commas=True):
-        lengths = [pixels(part) for part in split_css(layer) if pixels(part) is not None]
+        lengths = [size for part in split_css(layer) if (size := pixels(part)) is not None]
         ring |= len(lengths) == 4 and lengths[:2] == [0, 0] and lengths[3] > 0
     missing, alternatives = [], []
     for selector in selectors:
         candidates = focus[focus_owner(selector)]
+        elements.budget.step(1 + len(candidates))
         if any(visible and (not important or strong) and (not context or context == rule.context)
                for visible, strong, context, _ in candidates):
             continue
@@ -1231,7 +1521,7 @@ def inspect_focus(rule, selectors, parts, focus, palette, elements, report, scop
     if missing:
         programmatic = []
         for selector in missing:
-            nodes = [node for node in elements if matches_element(focus_owner(selector), node)]
+            nodes = list(elements.matching(focus_owner(selector)))
             if nodes and all(attr(node, "tabindex") == "-1" or ("tabindex" not in node.attrs and node.tag not in
                     {"a", "button", "input", "select", "textarea", "summary", "iframe"} and "contenteditable" not in node.attrs)
                     for node in nodes):
@@ -1342,13 +1632,24 @@ def motion_effects(values):
                  for i, name in enumerate(names) if name.lower() != "none")
 
 
+def split_media(query, operator):
+    terms = []
+    for word in split_css(query):
+        if word == operator:
+            yield " ".join(terms)
+            terms.clear()
+        else:
+            terms.append(word)
+    yield " ".join(terms)
+
+
 def media_motion_context(context, preference):
     remaining = []
     matched = False
     for scope in context:
         if scope.lower().startswith("@media"):
             query = scope[6:].strip().lower()
-            terms = re.split(r"\s+and\s+", query)
+            terms = list(split_media(query, "and"))
             if "," not in query and not query.startswith("not ") and " or " not in query:
                 original = terms
                 terms = [term for term in terms if not (match := re.fullmatch(
@@ -1362,7 +1663,7 @@ def media_motion_context(context, preference):
     return tuple(remaining) if matched else None
 
 
-def inspect_motion(rule, rule_order, selectors, cascade, palette, reduced, has_reduce_query, report):
+def inspect_motion(rule, rule_order, selectors, cascade, palette, reduced, has_reduce_query, report, budget):
     if any(media_motion_context(rule.context, mode) is not None for mode in ("reduce", "no-preference")):
         return
     for family, properties in MOTION.items():
@@ -1376,10 +1677,15 @@ def inspect_motion(rule, rule_order, selectors, cascade, palette, reduced, has_r
         uncovered = []
         has_override = False
         for selector in selectors:
+            budget.step()
             overrides = props.copy()
             uncertain = False
-            candidates = [*reduced.get(selector, ()), *reduced.get("*", ())] if selector != "*" else reduced.get("*", ())
+            specific = reduced.get(selector, ()) if selector != "*" else ()
+            universal = reduced.get("*", ())
+            budget.step(len(specific) + len(universal))
+            candidates = [*specific, *universal]
             for order, candidate_selector, candidate, context, declarations, candidate_palette in sorted(candidates):
+                budget.step()
                 replacements = {key: declarations[key] for key in properties if key in declarations}
                 if not replacements:
                     continue
@@ -1418,7 +1724,7 @@ def inspect_motion(rule, rule_order, selectors, cascade, palette, reduced, has_r
 
 
 VIEWPORTS = (320, 768, 1280)
-MEDIA_WIDTH = re.compile(r"\(\s*(?:(min|max)-)?width\s*:\s*([^()]+)\)")
+MEDIA_WIDTH = re.compile(r"\(\s*(?:(min|max)-)?width\s*:([^()]+)\)")
 MEDIA_OPERAND = rf"(?:width|{WORD}px|0)"
 MEDIA_RANGE = re.compile(rf"\(\s*({MEDIA_OPERAND})\s*(<=|>=|<|>|=)\s*({MEDIA_OPERAND})"
                          rf"(?:\s*(<=|>=|<|>|=)\s*({MEDIA_OPERAND}))?\s*\)")
@@ -1464,42 +1770,105 @@ def media_at_width(context, viewport):
     def query_active(branch):
         negative = branch.startswith("not ")
         query = branch.removeprefix("not ")
-        groups = re.split(r"\s+or\s+(?![^()]*\))", query)
-        result = any_condition(all_conditions(media_feature(term, viewport) for term in re.split(
-            r"\s+and\s+(?![^()]*\))", group)) for group in groups)
+        result = any_condition(all_conditions(media_feature(term, viewport) for term in split_media(group, "and"))
+                               for group in split_media(query, "or"))
         return not result if negative and result is not None else result
 
     return all_conditions(any_condition(query_active(branch) for branch in split_css(scope[6:].lower(), commas=True))
                           for scope in context if re.match(r"@media\b", scope, re.I))
 
 
-def simple_selector(node, selector):
-    match = re.fullmatch(r"(\*|[a-zA-Z][\w-]*)?((?:[.#][\w-]+)*)", selector)
-    if not match or not selector:
-        return False
-    if match[1] not in {None, "*", node.tag}:
-        return False
-    return all(name in classes(node) if kind == "." else name == attr(node, "id")
-               for kind, name in re.findall(r"([.#])([\w-]+)", match[2]))
+SIMPLE_SELECTOR = re.compile(r"(\*|[a-zA-Z][\w-]*)?((?:[.#][\w-]+)*)")
 
 
-def matches_element(selector, node):
-    parts = list(split_selector_at(selector, SELECTOR_COMBINATOR, keep_combinators=True))
-    if not parts or not simple_selector(node, parts.pop()):
-        return False
-    while parts:
-        direct = parts[-1] == ">"
-        if direct:
-            parts.pop()
-        if not parts:
+class ElementIndex:
+    def __init__(self, nodes, budget):
+        self.budget = budget
+        self.nodes = nodes
+        self.keys = {}
+        self.by_key = defaultdict(list)
+        self.controls = defaultdict(list)
+        self.selectors = {}
+        self.has_template = False
+        for node in nodes:
+            names = classes(node)
+            budget.step(1 + len(names))
+            identifier = attr(node, "id")
+            keys = {node.tag, *("." + name for name in names)}
+            if identifier:
+                keys.add("#" + identifier)
+            self.keys[id(node)] = keys
+            for key in keys:
+                self.by_key[key].append(node)
+            if node.tag in {"a", "button"} or attr(node, "role") == "button":
+                for name in names:
+                    self.controls[name].append(names)
+            self.has_template |= node.templated or "..." in node.attrs or any(
+                dynamic_attribute(node, name) for name in ("class", "classname", "id"))
+
+    def parts(self, selector):
+        if selector not in self.selectors:
+            parts = []
+            for part in split_selector_at(selector, SELECTOR_COMBINATOR, keep_combinators=True):
+                if part == ">":
+                    parts.append(part)
+                    continue
+                match = SIMPLE_SELECTOR.fullmatch(part)
+                if not match:
+                    parts = []
+                    break
+                keys = set(re.findall(r"[.#][\w-]+", match[2]))
+                if match[1] not in {None, "*"}:
+                    keys.add(match[1])
+                parts.append(keys)
+            self.selectors[selector] = parts
+        return self.selectors[selector]
+
+    def matches(self, selector, node):
+        return self.matches_parts(self.parts(selector), node)
+
+    def matches_parts(self, parts, node):
+        self.budget.step()
+        if not parts or parts[-1] == ">" or not parts[-1] <= self.keys[id(node)]:
             return False
-        test = parts.pop()
-        node = node.parent
-        while node and not direct and not simple_selector(node, test):
+        index = len(parts) - 2
+        while index >= 0:
+            direct = parts[index] == ">"
+            if direct:
+                index -= 1
+            if index < 0 or parts[index] == ">":
+                return False
             node = node.parent
-        if not node or not simple_selector(node, test):
-            return False
-    return True
+            while node:
+                self.budget.step()
+                if parts[index] <= self.keys[id(node)]:
+                    break
+                if direct:
+                    return False
+                node = node.parent
+            if not node:
+                return False
+            index -= 1
+        return True
+
+    def matching(self, selector, *, file=None):
+        self.budget.step()
+        parts = self.parts(selector)
+        if not parts or parts[-1] == ">":
+            return
+        lists = (self.by_key.get(key, ()) for key in parts[-1])
+        for node in min(lists, key=len, default=self.nodes):
+            self.budget.step()
+            if (file is None or node.file == file) and self.matches_parts(parts, node):
+                yield node
+
+    def has_control(self, names):
+        groups = (self.controls.get(name, ()) for name in names)
+        for candidate in min(groups, key=len):
+            self.budget.step()
+            if names <= candidate:
+                return True
+        return False
 
 
 def clipping_declarations(rule, props, palette):
@@ -1514,7 +1883,7 @@ def clipping_declarations(rule, props, palette):
     return (x_mode[0] if x_mode else "", position)
 
 
-def clipped_decoration(selector, props, position, viewport, local, nodes, clipping):
+def clipped_decoration(selector, props, position, viewport, local, nodes, clipping, elements):
     pseudo = PSEUDO_DECORATION.search(selector)
     host = selector[:pseudo.start()] if pseudo else selector
     if position == "fixed":
@@ -1523,7 +1892,8 @@ def clipped_decoration(selector, props, position, viewport, local, nodes, clippi
     def clips(container, node=None):
         modes, has_clipping_box = [], False
         for owner, context, (mode, box_position) in clipping:
-            if owner == container or (node is not None and matches_element(owner, node)):
+            elements.budget.step()
+            if owner == container or (node is not None and elements.matches(owner, node)):
                 active = media_at_width(context, viewport)
                 if active is not False:
                     modes.append(mode)
@@ -1540,9 +1910,10 @@ def clipped_decoration(selector, props, position, viewport, local, nodes, clippi
             chain = []
             ancestor = node
             while ancestor:
+                elements.budget.step()
                 chain.append(ancestor)
                 ancestor = ancestor.parent
-            decorative = any(hidden_element(ancestor) for ancestor in chain)
+            decorative = any(hidden_element(ancestor, budget=elements.budget) for ancestor in chain)
             if pseudo:
                 decorative |= generated in {'""', "''", "none", "normal"}
             if not decorative or not any(clips(None, ancestor) for ancestor in (chain if pseudo else chain[1:])):
@@ -1584,25 +1955,27 @@ def inspect_overflow(rule, selectors, props, local, elements, clipping, hidden_r
         report.skip("OVERFLOW", f"Resolve the wrapping behavior in a browser{scope}.", rule.file, props["white-space"].line)
     if whitespace in {"nowrap", "pre"} and value("text-overflow") != "ellipsis":
         candidates.append(("white-space", list(VIEWPORTS)))
-    has_template = any(node.templated or "..." in node.attrs or any(dynamic_attribute(node, name) for name in
-                       ("class", "classname", "id")) for node in elements)
+    has_template = elements.has_template
     for name, viewports in candidates:
         for selector in selectors:
+            elements.budget.step()
             host = PSEUDO_DECORATION.split(selector, maxsplit=1)[0]
-            nodes = ([rule.element] if rule.element else [node for node in elements if matches_element(host, node)]) if viewports else []
+            nodes = ([rule.element] if rule.element else list(elements.matching(host))) if viewports else []
             dynamic_owner = False
             hidden = False
             hidden_contexts = set()
             for node in nodes:
                 while node:
+                    elements.budget.step()
                     dynamic_owner |= "..." in node.attrs or any(dynamic_attribute(node, attr_name) for attr_name in
                                                                ("class", "classname", "id", "style", "hidden", "aria-hidden"))
-                    hidden |= ("hidden" in node.attrs and not dynamic_attribute(node, "hidden")) or inline_hidden(node, rendered=True)
-                    hidden_contexts.update(context for owner, context in hidden_rules if matches_element(owner, node))
+                    hidden |= ("hidden" in node.attrs and not dynamic_attribute(node, "hidden")) or inline_hidden(
+                        node, rendered=True, budget=elements.budget)
+                    hidden_contexts.update(context for owner, context in hidden_rules if elements.matches(owner, node))
                     node = node.parent
             # Report the first tested viewport where this candidate is active and uncontained.
             unknown = False
-            missing_owner = not nodes and (position in {"absolute", "fixed"} or bool(elements and re.search(r"[\s>+~:]", host)))
+            missing_owner = not nodes and (position in {"absolute", "fixed"} or bool(elements.nodes and re.search(r"[\s>+~:]", host)))
             for viewport in viewports:
                 active = media_at_width(rule.context, viewport)
                 if active is False:
@@ -1611,7 +1984,7 @@ def inspect_overflow(rule, selectors, props, local, elements, clipping, hidden_r
                         or any(media_at_width(context, viewport) is not False for context in hidden_contexts)):
                     unknown = True
                     continue
-                if clipped_decoration(selector, props, position, viewport, local, nodes, clipping):
+                if clipped_decoration(selector, props, position, viewport, local, nodes, clipping, elements):
                     continue
                 if name == "white-space":
                     measured = f"white-space: {whitespace}; no ellipsis"
@@ -1647,8 +2020,7 @@ PLAIN_DARK = re.compile(r"@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)", r
 SELECTOR_UNCERTAINTY = "A functional selector may change which elements receive these styles. Verify the selector match and computed styles."
 
 
-def rule_items(rule):
-    props = rule.props
+def rule_items(props):
     result = {code: [item for name, item in props.items() if pattern.fullmatch(name)]
               for code, pattern in CHECK_PROPERTIES.items()}
     if "all" in props or "@dependency" in props:
@@ -1658,17 +2030,24 @@ def rule_items(rule):
     return result
 
 
-def adjacent_rules(rules):
+def adjacent_rules(rules, budget):
     merged = []
+    merging = False
     for rule in rules:
+        budget.step()
         if merged:
             previous = merged[-1]
             if (rule.selector and not previous.tag and not rule.tag and not previous.uncertainty and not rule.uncertainty
                     and (previous.file, previous.selector, previous.context, previous.component) ==
                         (rule.file, rule.selector, rule.context, rule.component)):
-                merged[-1] = replace(previous, declarations=previous.declarations + rule.declarations)
+                if not merging:
+                    previous = replace(previous, declarations=previous.declarations.copy())
+                    merged[-1] = previous
+                    merging = True
+                previous.declarations.extend(rule.declarations)
                 continue
         merged.append(rule)
+        merging = False
     return merged
 
 
@@ -1693,51 +2072,69 @@ def selector_owner(selector):
     return owner, frozenset(re.findall(r"[.#][\w-]+", host))
 
 
-def cascade_gaps(rules, elements, items, selectors, functional):
+def cascade_gaps(rules, elements, props, items, selectors, functional, budget):
     # Index the rightmost selector requirements. Shared owners and classes
     # observed together in markup can change a declaration's winning value.
     slots = defaultdict(set)
+    unqualified = defaultdict(set)
     owners = defaultdict(set)
-    components = defaultdict(list)
+    components = set()
     functional_orders = {order for order, parts in enumerate(selectors) if functional.intersection(parts)}
     selector_names = {selector: selector_owner(selector) for parts in selectors for selector in parts}
     decorations = {selector for selector in selector_names if PSEUDO_DECORATION.search(selector_surface(selector))}
-    props = [rule.props for rule in rules]
     inline_orders = {order for order, rule in enumerate(rules) if rule.element}
-    for node in elements:
-        components[node.file].append(node)
-        keys = {node.tag, *("." + name for name in classes(node))}
-        if attr(node, "id") and not dynamic_attribute(node, "id"):
-            keys.add("#" + attr(node, "id"))
+    for node in elements.nodes:
+        components.add(node.file)
+        keys = elements.keys[id(node)]
+        if dynamic_attribute(node, "id"):
+            keys = keys - {"#" + attr(node, "id")}
+        budget.step(1 + len(keys) ** 2)
         for key in keys:
             owners[key].update(keys)
     for order, parts in enumerate(selectors):
+        budget.step(1 + len(parts))
         if rules[order].element:
             node = rules[order].element
-            for key in {node.tag, *("." + name for name in classes(node)), "#" + attr(node, "id")}:
+            for key in elements.keys[id(node)]:
                 slots[key].add(order)
             continue
         for selector in parts:
             tag, keys = selector_names[selector]
             for key in {*keys, tag} - {""} or {"*"}:
                 slots[key].add(order)
+            if not keys and tag:
+                unqualified[tag].add(order)
 
     for order, rule in enumerate(rules):
+        budget.step()
         remaining = {code for code, entries in items[order].items() if entries and code != "DARK"}
         if not remaining:
             continue
+        budget.step(len(slots["*"]) + len(functional_orders))
         competitors = slots["*"] | functional_orders
         if rule.element:
-            for key in {rule.element.tag, *("." + name for name in classes(rule.element)), "#" + attr(rule.element, "id")}:
+            for key in elements.keys[id(rule.element)]:
+                budget.step(1 + len(slots[key]))
                 competitors.update(slots[key])
         for selector in selectors[order]:
             tag, keys = selector_names[selector]
+            qualified = keys and selector not in functional
             if not tag and not keys:
+                budget.step(len(inline_orders))
                 competitors.update(inline_orders)
-            for key in {*keys, tag} - {""}:
+            if qualified and tag:
+                budget.step(len(unqualified[tag]))
+                competitors.update(unqualified[tag])
+            lookup = keys if qualified else {*keys, tag} - {""}
+            for key in lookup:
                 for related in owners.get(key, set()) | {key}:
-                    competitors.update(slots[related])
+                    # Two qualified selectors must share a class or ID or have
+                    # requirements observed together on an element.
+                    related_slots = unqualified if qualified and not related.startswith((".", "#")) else slots
+                    budget.step(1 + len(related_slots[related]))
+                    competitors.update(related_slots[related])
         for other_order in competitors - {order}:
+            budget.step()
             other = rules[other_order]
             if any(scope.lower().startswith(("@keyframes", "@-webkit-keyframes")) for scope in other.context):
                 continue
@@ -1749,20 +2146,21 @@ def cascade_gaps(rules, elements, items, selectors, functional):
                 node, stylesheet = (rule.element, other_order) if rule.element else (other.element, order)
                 if rules[stylesheet].component and rules[stylesheet].file != node.file:
                     continue
-                if not any(selector_may_apply(selector, node) for selector in selectors[stylesheet]):
+                if not any(selector_may_apply(selector, node, elements) for selector in selectors[stylesheet]):
                     continue
-            elif not any(selectors_overlap(a, b, owners, selector_names, decorations, functional)
+            elif not any(selectors_overlap(a, b, owners, selector_names, decorations, functional, budget)
                          for a in selectors[order] for b in selectors[other_order]):
                 continue
             if rule.component != other.component and rule.file != other.file:
                 scoped, global_order = (rule, other_order) if rule.component else (other, order)
                 simple = all(re.fullmatch(r"[\w\s>.*#-]+", selector) for selector in selectors[global_order])
-                if simple and components[scoped.file] and not any(
-                        matches_element(selector, node) for selector in selectors[global_order] for node in components[scoped.file]):
+                if simple and scoped.file in components and not any(
+                        next(elements.matching(selector, file=scoped.file), None) for selector in selectors[global_order]):
                     continue
             for code in sorted(remaining):
                 entries = items[order][code]
                 changes = items[other_order][code]
+                budget.step(len(entries) + len(changes))
                 if code in {"FOCUS", "MOTION"} and not (rule.element or other.element or other.uncertainty or other_order in functional_orders or unsupported_context(other, code) or
                                                          other.context == rule.context and set(selectors[order]) & set(selectors[other_order])):
                     continue
@@ -1783,16 +2181,18 @@ def cascade_gaps(rules, elements, items, selectors, functional):
                 break
 
 
-def selector_may_apply(selector, node):
+def selector_may_apply(selector, node, elements):
+    elements.budget.step()
     if PSEUDO_DECORATION.search(selector_surface(selector)):
         return False
     if re.fullmatch(r"[\w\s>.*#-]+", selector):
-        return matches_element(selector, node)
+        return elements.matches(selector, node)
     tag, keys = selector_owner(selector)
-    return (not tag or tag == node.tag) and keys <= {*("." + name for name in classes(node)), "#" + attr(node, "id")}
+    return (not tag or tag == node.tag) and keys <= elements.keys[id(node)]
 
 
-def selectors_overlap(left, right, owners, selector_names, decorations, functional):
+def selectors_overlap(left, right, owners, selector_names, decorations, functional, budget):
+    budget.step()
     if (left in decorations) != (right in decorations):
         return False
     left_tag, left_keys = selector_names[left]
@@ -1804,7 +2204,12 @@ def selectors_overlap(left, right, owners, selector_names, decorations, function
         return False
     if left in functional or right in functional or not left_keys or not right_keys or left_keys & right_keys:
         return True
-    return any(right_keys & owners.get(key, set()) for key in left_keys)
+    for key in left_keys:
+        related = owners.get(key, ())
+        budget.step(1 + min(len(right_keys), len(related)))
+        if not right_keys.isdisjoint(related):
+            return True
+    return False
 
 
 BOX_AXES = (("width", "inline-size", ("left", "right"), "inline"),
@@ -1907,23 +2312,33 @@ def touch_extent(rule, axis, logical, sides, flow, palette):
     return item, outer if isfinite(outer) else None
 
 
-def inspect_web(rules, elements, report, *, dynamic_focus=False, script_theme=None):
-    rules = adjacent_rules(rules)
-    items = [rule_items(rule) for rule in rules]
-    selectors_by_rule = [split_selectors(rule.selector) for rule in rules]
+def inspect_web(rules, nodes, report, *, dynamic_focus=False, script_theme=None, budget=None):
+    budget = budget if budget is not None else ScanBudget()
+    rules = adjacent_rules(rules, budget)
+    elements = ElementIndex(nodes, budget)
+    props_by_rule, items, selectors_by_rule = [], [], []
+    for rule in rules:
+        budget.step(1 + len(rule.declarations))
+        props = rule.props
+        props_by_rule.append(props)
+        items.append(rule_items(props))
+        selectors = split_selectors(rule.selector)
+        budget.step(len(selectors))
+        selectors_by_rule.append(selectors)
     functional = {selector for selectors in selectors_by_rule for selector in selectors
                   if "(" in selector and FUNCTIONAL_SELECTOR.search(css_unescape(selector_surface(selector)))}
-    registered = token_dependents(rules, registered_properties(rules))
+    registered = token_dependents(rules, registered_properties(rules, budget), budget)
     functional_tokens = token_dependents(rules, {
         item.name for rule, selectors in zip(rules, selectors_by_rule) if functional.intersection(selectors)
         for item in rule.declarations if item.name.startswith("--")
-    })
+    }, budget)
     unknown_values = dict.fromkeys(registered | functional_tokens)
     gaps = defaultdict(dict)
-    for order, code, reason in cascade_gaps(rules, elements, items, selectors_by_rule, functional):
+    for order, code, reason in cascade_gaps(rules, elements, props_by_rule, items, selectors_by_rule, functional, budget):
         gaps[order][code] = reason
     unresolved_tokens = False
     for order, rule in enumerate(rules):
+        budget.step(1 + len(rule.declarations))
         if any(scope.lower().startswith(("@keyframes", "@-webkit-keyframes")) for scope in rule.context):
             continue
         context = unsupported_context(rule, "CONTRAST")
@@ -1936,28 +2351,30 @@ def inspect_web(rules, elements, report, *, dynamic_focus=False, script_theme=No
                 if code == "OVERFLOW" and any(item.name in WRAPPING_LONGHANDS for item in entries):
                     reason = "White-space longhands affect wrapping. Verify the computed white-space and overflow."
                 if unknown_values:
-                    references = set().union(*(token_references(item.value) for item in entries))
+                    references = set()
+                    for item in entries:
+                        budget.step()
+                        references.update(token_references(item.value))
                     if registered & references:
                         reason = "An @property registration can change this value. Verify the registered property and computed styles."
                     elif functional_tokens & references:
                         reason = "A functional selector can change a referenced token. Verify the selector match and computed styles."
-                if not reason and "all" in rule.props:
+                if not reason and "all" in props_by_rule[order]:
                     reason = "The all shorthand may reset the checked declarations."
                 if reason:
                     gaps[order][code] = reason
     for order, rule in enumerate(rules):
+        budget.step(1 + len(props_by_rule[order]))
         for code, entries in items[order].items():
             if unresolved_tokens and any(re.search(r"\bvar\(|\$", item.value, re.I) for item in entries):
                 gaps[order].setdefault(code, "A conditional or generated token may change this value. Verify computed styles.")
             if code in gaps[order]:
                 for line in sorted({item.line for item in entries}):
                     report.skip(code, gaps[order][code], rule.file, line)
-    tokens, dark_tokens = global_tokens(rules)
-    dark_values = {name: literal for (_, name), literal in dark_tokens.items()}
+    tokens, dark_tokens = global_tokens(rules, props_by_rule, selectors_by_rule, budget)
     findings_for_tokens = defaultdict(list)
     spacing = defaultdict(set)
     raw_spaces = []
-    controls = [classes(node) for node in elements if node.tag in {"a", "button"} or attr(node, "role") == "button"]
     focus = defaultdict(list)
     focus_rules = defaultdict(list)
     dark = False
@@ -1968,15 +2385,17 @@ def inspect_web(rules, elements, report, *, dynamic_focus=False, script_theme=No
     has_reduce_query = False
     first_color = first_color_token = None
     for order, rule in enumerate(rules):
-        props = rule.props
+        props = props_by_rule[order]
+        budget.step(1 + len(rule.declarations))
         selectors = selectors_by_rule[order]
         dark = dark or (not rule.uncertainty and not functional.intersection(selectors) and dark_rule(rule) and
                         any(name.startswith("--") or name in COLOR_PROPERTIES for name in props))
         local_tokens = {name: item.value for name, item in props.items() if name.startswith(("--", "$"))}
-        base = {name: literal for (file, name), literal in tokens.items() if not file or file == rule.file}
-        dark_palette = ChainMap(unknown_values, local_tokens, dark_values, base)
-        local = dark_palette if dark_rule(rule) else ChainMap(unknown_values, local_tokens, base)
+        base = (tokens.get(rule.file, {}), tokens.get("", {}))
+        dark_palette = ChainMap(unknown_values, local_tokens, dark_tokens, *base)
+        local = dark_palette if dark_rule(rule) else ChainMap(unknown_values, local_tokens, *base)
         for item in props.values():
+            budget.step()
             if item.name in COLOR_PROPERTIES or item.name.startswith(("--", "$")):
                 if re.search(r"\blight-dark\(", resolve_value(item.value, local) or item.value, re.I):
                     dark = True
@@ -1991,12 +2410,14 @@ def inspect_web(rules, elements, report, *, dynamic_focus=False, script_theme=No
             for selector in selectors:
                 reduced[selector].append((order, selector, rule, context, motion, local))
         mode = clipping_declarations(rule, props, local)
+        hidden = visually_absent(props, local)
         for selector in selectors:
+            budget.step()
             if "FOCUS" not in gaps[order] and FOCUS_STATE.search(selector):
                 focus_rules[(rule.file, selector, rule.context)].append((rule, local))
             if mode and not rule.uncertainty and not unsupported_context(rule, "OVERFLOW") and not PSEUDO_DECORATION.search(selector):
                 clipping.append((selector, rule.context, mode))
-            if visually_absent(props, local):
+            if hidden:
                 hidden_rules.append((selector, rule.context))
 
     for (file, selector, context), blocks in focus_rules.items():
@@ -2004,6 +2425,7 @@ def inspect_web(rules, elements, report, *, dynamic_focus=False, script_theme=No
         combined = Rule(file, selector, context)
         for rule, palette in blocks:
             for item in rule.declarations:
+                budget.step()
                 if item.name in OUTLINE or item.name in OUTLINE["outline"] or ALTERNATIVE_FOCUS.match(item.name):
                     raw, important = declaration_priority(item.value)
                     value = resolve_value(raw, palette) or "var(--unresolved)"
@@ -2019,6 +2441,7 @@ def inspect_web(rules, elements, report, *, dynamic_focus=False, script_theme=No
             focus[owner].append((complete, strong, context, alternate))
 
     for order, (rule, props, selectors, local, dark_palette, background, outline, motion) in enumerate(prepared):
+        budget.step()
         # Root-level SCSS declarations are still collected as scale tokens.
         active = bool(selectors) and not any(scope.startswith(("@keyframes", "@-webkit-keyframes")) for scope in rule.context)
 
@@ -2031,6 +2454,7 @@ def inspect_web(rules, elements, report, *, dynamic_focus=False, script_theme=No
         scope = f" inside {' / '.join(rule.context)}" if rule.context else ""
         applies = f"when {rule.selector} applies{scope}"
         for item in rule.declarations:
+            budget.step()
             raw, _ = declaration_priority(item.value)
             if rule.uncertainty or unsupported_context(rule, "DARK"):
                 continue
@@ -2049,6 +2473,7 @@ def inspect_web(rules, elements, report, *, dynamic_focus=False, script_theme=No
                 findings_for_tokens[("color", literal)].append((rule, item, raw))
             if SPACE_PROPERTY.fullmatch(item.name):
                 for part in raw.split():
+                    budget.step()
                     size = dimension(part, "px")
                     if size is not None and size != 0:
                         findings_for_tokens[("space", size)].append((rule, item, part))
@@ -2116,7 +2541,7 @@ def inspect_web(rules, elements, report, *, dynamic_focus=False, script_theme=No
         if "FOCUS" not in gaps[order]:
             inspect_focus(rule, selectors, outline, focus, local, elements, report, scope, dynamic_focus)
 
-        targets = [selector for selector in selectors if button_target(rule, [selector], controls)]
+        targets = [selector for selector in selectors if button_target(rule, [selector], elements)]
         if targets and "TOUCH" not in gaps[order]:
             for axis, logical, sides, flow in BOX_AXES:
                 item, outer = touch_extent(rule, axis, logical, sides, flow, local)
@@ -2154,9 +2579,9 @@ def inspect_web(rules, elements, report, *, dynamic_focus=False, script_theme=No
             else:
                 inspect_overflow(rule, visible, props, local, elements, clipping, hidden_rules, report, scope)
         if "MOTION" not in gaps[order]:
-            inspect_motion(rule, order, selectors, motion, local, reduced, has_reduce_query, report)
+            inspect_motion(rule, order, selectors, motion, local, reduced, has_reduce_query, report, budget)
 
-    selection = theme_selection(rules, elements) or script_theme
+    selection = theme_selection(rules, nodes, budget) or script_theme
     if selection:
         file, line, evidence = selection
         report.skip("DARK", f"Found {evidence}. Verify the active palette and contrast in the browser.", file, line)
@@ -2165,13 +2590,17 @@ def inspect_web(rules, elements, report, *, dynamic_focus=False, script_theme=No
         report.add("DARK", "low", rule.file, item.line, "Explicit colors; no dark media rules or dark token selector found",
                    "Switch to dark mode in the scanned interface.", "Provide a dark palette and verify its text and control contrast.")
 
+    shared = spacing[""]
     for rule, item, size in raw_spaces:
-        scale = spacing.get("", set()) | spacing.get(rule.file, set())
-        if len(scale) >= 2 and size not in scale:
+        budget.step()
+        local_scale = spacing[rule.file]
+        has_scale = len(shared) >= 2 or len(local_scale) >= 2 or bool(shared and local_scale and shared != local_scale)
+        if has_scale and size not in shared and size not in local_scale:
             report.add("TOKENS", "low", rule.file, item.line, f"{item.name}: {size:g}px; outside the declared spacing scale",
                        f"Compare {rule.selector} with the shared spacing scale.", "Use the nearest spacing token or document the exception.")
     if any(item.name.startswith(("--", "$")) for rule in rules for item in rule.declarations):
         for (kind, _), entries in findings_for_tokens.items():
+            budget.step()
             if len(entries) < 5:
                 continue
             rule, item, raw = entries[0]
@@ -2200,12 +2629,15 @@ def parse_android(source, report):
     stack = []
 
     def start(tag, attrs):
+        source.step(1 + len(attrs))
         stack.append((tag, attrs, parser.CurrentLineNumber, []))
 
     def end(_):
+        source.step()
         nodes.append(stack.pop())
 
     def text(content):
+        source.step()
         if stack:
             stack[-1][3].append(content)
 
@@ -2240,7 +2672,7 @@ def android_qualifier(options, config):
     return next((qualifier for qualifier in priorities if qualifier in options), None)
 
 
-def android_color(value, variants, config):
+def android_color(value, variants, config, budget):
     seen = set()
     for _ in range(128):
         match = ANDROID_REF.fullmatch(value)
@@ -2250,6 +2682,7 @@ def android_color(value, variants, config):
         if match[1]:
             return {"black": "#000000", "white": "#ffffff", "transparent": "#00000000"}.get(name)
         options = variants.get(name, {})
+        budget.step(1 + len(options))
         if name in seen or any(android_config(qualifier) is None for qualifier in options):
             return None
         selected = android_qualifier(options, config)
@@ -2260,20 +2693,25 @@ def android_color(value, variants, config):
     return None
 
 
-def inspect_android(sources, report):
+def inspect_android(sources, report, *, budget=None):
+    budget = budget if budget is not None else ScanBudget()
     palettes = defaultdict(lambda: defaultdict(dict))
     first_colors = {}
     night = set()
     layouts = []
     layout_options = defaultdict(set)
     for source in sources:
+        budget.step()
         path = Path(source.file)
         module = path.parent.parent.as_posix()
         folder = path.parent.name
         qualifier = folder.partition("-")[2]
-        nodes = parse_android(source, report)
+        nodes = check_source(source, report, parse_android, report)
+        if nodes is None:
+            continue
         if folder.startswith("values"):
             for tag, attrs, line, content in nodes:
+                budget.step()
                 if tag == "color" and attrs.get("name"):
                     palettes[module][attrs["name"]][qualifier] = "".join(content).strip()
                     first_colors.setdefault(module, (source.file, line))
@@ -2285,21 +2723,34 @@ def inspect_android(sources, report):
             if nodes and NIGHT.search(qualifier):
                 night.add(module)
 
+    palette_modes = {}
+    for module, palette in palettes.items():
+        qualifiers = set()
+        for options in palette.values():
+            budget.step(1 + len(options))
+            qualifiers.update(options)
+        configs = [parsed for option in qualifiers if (parsed := android_config(option)) is not None]
+        palette_modes[module] = (any(direction for direction, _ in configs), any(theme for _, theme in configs))
+
     for source, nodes, module, qualifier in layouts:
+        budget.step()
         variants = palettes[module]
         siblings = layout_options[(module, Path(source.file).name)]
         config = android_config(qualifier)
         modes = []
+        budget.step(len(siblings))
         if config is not None and all(android_config(option) is not None for option in siblings):
             orientation, theme = config
-            palette_configs = [android_config(option) for options in variants.values() for option in options]
-            orientation_matters = any(item and item[0] for item in palette_configs) or any(android_config(option)[0] for option in siblings)
-            night_matters = any(item and item[1] for item in palette_configs) or any(android_config(option)[1] for option in siblings)
+            has_orientation, has_night = palette_modes.get(module, (False, False))
+            sibling_configs = [android_config(option) for option in siblings]
+            orientation_matters = has_orientation or any(item[0] for item in sibling_configs)
+            night_matters = has_night or any(item[1] for item in sibling_configs)
             orientations = [orientation] if orientation or not orientation_matters else ["port", "land"]
             themes = [theme] if theme else (["notnight", "night"] if night_matters else ["notnight"])
             modes = [(direction, mode) for direction in orientations for mode in themes
                      if android_qualifier(siblings, (direction, mode)) == qualifier]
         for full_tag, attrs, line, _ in nodes:
+            budget.step(1 + len(attrs))
             tag = full_tag.rsplit(".", 1)[-1]
             props = {key.removeprefix(ANDROID): value for key, value in attrs.items() if key.startswith(ANDROID)}
             condition = f"When Android inflates <{tag}> from this layout."
@@ -2318,7 +2769,7 @@ def inspect_android(sources, report):
                     report.skip("CONTRAST", f"Layout resource qualifiers require device verification. {condition}", source.file, line)
                 seen_pairs = set()
                 for mode in modes:
-                    pair = (android_color(foreground, variants, mode), android_color(background, variants, mode))
+                    pair = (android_color(foreground, variants, mode, budget), android_color(background, variants, mode, budget))
                     if pair in seen_pairs:
                         continue
                     seen_pairs.add(pair)
@@ -2352,82 +2803,150 @@ def inspect_android(sources, report):
                            f"<{tag}> has no contentDescription", condition,
                            "Supply a localized contentDescription or explicitly mark a decorative image.")
     for module, (file, line) in first_colors.items():
+        budget.step()
         if module not in night:
             report.add("DARK", "low", file, line, "Explicit colors; no night-qualified colors or layouts found",
                        "Switch Android to night mode in this resource set.", "Supply night resources or verified theme-aware colors.")
 
 
-def inspect_states(source, report):
-    content = re.sub(r"<!--[\s\S]*?-->", blank, source.text)
-    content = SCRIPT_COMMENTS.sub(lambda m: blank(m) if m[0].startswith(("/*", "//")) else m[0], content)
-    match = LIST_OR_REQUEST.search(content)
-    if match:
-        missing = [state for state, pattern in STATE_MARKERS.items() if not re.search(pattern, content, re.I)]
+def inspect_states(source, sections, report):
+    offsets = [offset + match.start() for content, offset in sections if (match := LIST_OR_REQUEST.search(content))]
+    if offsets:
+        missing = [state for state, pattern in STATE_MARKERS.items()
+                   if not any(re.search(pattern, content, re.I) for content, _ in sections)]
         if missing:
-            report.add("STATES", "low", source.file, source.line(match.start()),
+            report.add("STATES", "low", source.file, source.line(min(offsets)),
                        f"No local markers for {', '.join(missing)} (heuristic)",
                        "Exercise empty data, a pending request, and a failed request on the owning screen.",
                        "Verify parent-provided states and add handling for any missing states.", heuristic=True)
 
 
-def scan(argument, min_severity="low", *, include_hidden=False):
-    root = scan_root(argument)
-    report = Report()
-    sources = load_sources(root, report, include_hidden=include_hidden)
-    dynamic_names = dynamic_focus = False
-    script_theme = None
-    for source in sources:
-        suffix = Path(source.file).suffix.lower()
-        if suffix in SCRIPTS | {".jsx", ".tsx"}:
-            scripts = ((source.text, 0),)
-        elif suffix not in CSS and suffix != ".xml":
-            markup = re.sub(r"<!--[\s\S]*?-->", blank, source.text)
-            scripts = ((match[1], match.start(1)) for match in SCRIPT_REGION.finditer(markup))
+@dataclass
+class WebSource:
+    rules: list = field(default_factory=list)
+    nodes: list = field(default_factory=list)
+    sections: list = field(default_factory=list)
+    dynamic_names: bool = False
+    dynamic_focus: bool = False
+    theme: tuple = None
+
+
+def prepare_web_source(source, suffix):
+    prepared = WebSource()
+    if suffix in CSS:
+        prepared.rules = source_styles(source)
+        return prepared
+    if suffix in SCRIPTS:
+        scripts = [(source.text, 0)]
+    else:
+        markup, regions = markup_regions(source)
+        prepared.nodes = parse_elements(source, markup)
+        prepared.rules = source_styles(source, regions)
+        scripts = [(body, offset) for tag, _, body, offset in regions if tag == "script"]
+        if suffix in {".jsx", ".tsx"}:
+            scripts.insert(0, (markup, 0))
         else:
-            continue
-        for script, offset in scripts:
-            dynamic_names |= bool(NAME_MUTATION.search(script))
-            dynamic_focus |= bool(FOCUS_MUTATION.search(script))
-            if script_theme is None:
-                content = SCRIPT_COMMENTS.sub(lambda m: blank(m) if m[0].startswith(("/*", "//")) else m[0], script)
-                match = THEME_SCRIPT.search(content)
-                if match:
-                    script_theme = source.file, source.line(offset + match.start()), "theme selection in script"
-    rules, elements, android = [], [], []
+            prepared.sections.append((markup, 0))
+    for script, offset in scripts:
+        source.step()
+        content = without_block_comments(source, script, offset, line_comments=True)
+        prepared.dynamic_names |= bool(NAME_MUTATION.search(content))
+        prepared.dynamic_focus |= bool(FOCUS_MUTATION.search(content))
+        if prepared.theme is None and (match := THEME_SCRIPT.search(content)):
+            prepared.theme = source.file, source.line(offset + match.start()), "theme selection in script"
+        if suffix not in SCRIPTS:
+            prepared.sections.append((content, offset))
+    return prepared
+
+
+def inspect_web_source(source, prepared, report, *, dynamic_names):
+    inspect_markup(source, prepared.nodes, report, dynamic_names=dynamic_names)
+    inspect_states(source, prepared.sections, report)
+    result = []
+    for node in prepared.nodes:
+        source.step()
+        rule = inline_rule(source, node)
+        if rule:
+            result.append(rule)
+        elif "style" in node.attrs:
+            report.skip("SOURCE", "Inline style has no supported static declarations.", source.file, node.line)
+            result.append(Rule(source.file, f"inline <{node.tag}>", (), [Declaration("all", "", node.line)],
+                               tag=node.tag, attrs=node.attrs, uncertainty="Inline style requires runtime verification.",
+                               element=node))
+    return result
+
+
+def inspect_group(report, files, operation, *args, **kwargs):
+    if not files:
+        return
+    group = Report()
+    try:
+        operation(*args, group, **kwargs)
+    except ScanBudgetExceeded:
+        for file in files:
+            report.skip("SOURCE", "Shared checks for this file were incomplete when the scan budget was exhausted.", file)
+        raise
+    except Exception:
+        for file in files:
+            report.skip("SOURCE", "Shared analysis could not be completed because of an unexpected error.", file)
+    else:
+        report.extend(group)
+
+
+def inspect_sources(root, report, budget, *, include_hidden):
+    sources = load_sources(root, report, budget=budget, include_hidden=include_hidden)
+    budget.files_scanned = len(sources)
+    web, android = [], []
     for source in sources:
+        budget.step()
         suffix = Path(source.file).suffix.lower()
-        if suffix in SCRIPTS:
-            continue
         if suffix == ".xml":
             android.append(source)
             continue
-        rules.extend(source_styles(source))
-        if suffix not in CSS:
-            nodes = parse_elements(source)
-            elements.extend(nodes)
-            inspect_markup(source, nodes, report, dynamic_names=dynamic_names)
-            inspect_states(source, report)
-            for node in nodes:
-                rule = inline_rule(source, node)
-                if rule:
-                    rules.append(rule)
-                elif "style" in node.attrs:
-                    line = source.line(node.start)
-                    report.skip("SOURCE", "Inline style has no supported static declarations.", source.file, line)
-                    rules.append(Rule(source.file, f"inline <{node.tag}>", (), [Declaration("all", "", line)],
-                                      tag=node.tag, attrs=node.attrs, uncertainty="Inline style requires runtime verification.",
-                                      element=node))
-    inspect_web(rules, elements, report, dynamic_focus=dynamic_focus, script_theme=script_theme)
-    inspect_android(android, report)
-    report.skip("RUNTIME", "Browser rendering, computed styles, image contrast, target bounds, focus order, accessible names, and the viewport/theme/state/text-scale matrix require runtime verification.")
-    report.skip("SOURCE", "External styles, unsupported selector intersections, inherited styles, generated markup, and omitted source files can affect the results.")
+        prepared = check_source(source, report, prepare_web_source, suffix)
+        if prepared is not None:
+            web.append((source, prepared))
+    dynamic_names = any(prepared.dynamic_names for _, prepared in web)
+    dynamic_focus = any(prepared.dynamic_focus for _, prepared in web)
+    script_theme = next((prepared.theme for _, prepared in web if prepared.theme), None)
+    rules, elements, web_files = [], [], set()
+    for source, prepared in web:
+        budget.step()
+        local = Report()
+        inline = check_source(source, report, inspect_web_source, prepared, local, dynamic_names=dynamic_names)
+        if inline is None:
+            continue
+        report.extend(local)
+        rules.extend(prepared.rules)
+        rules.extend(inline)
+        elements.extend(prepared.nodes)
+        if prepared.rules or prepared.nodes:
+            web_files.add(source.file)
+    if script_theme:
+        web_files.add(script_theme[0])
+    inspect_group(report, web_files, inspect_web, rules, elements, dynamic_focus=dynamic_focus, script_theme=script_theme, budget=budget)
+    inspect_group(report, [source.file for source in android], inspect_android, android, budget=budget)
     if android:
         report.skip("ANDROID", "Android themes, runtime font scale, hit areas, resource selection, and the accessibility tree require device or emulator verification.")
     if not rules and not elements and not android:
         report.skip("SOURCE", "No supported interface declarations or elements were read. For Android XML, scan res itself or a parent containing res/layout* and res/values*/colors.xml.")
+
+
+def scan(argument, min_severity="low", *, include_hidden=False):
+    budget = ScanBudget()
+    root = scan_root(argument)
+    report = Report()
+    try:
+        budget.step()
+        inspect_sources(root, report, budget, include_hidden=include_hidden)
+        budget.step(0)
+    except ScanBudgetExceeded:
+        report.skip("SCAN-BUDGET", "Whole-scan processing budget exceeded. Remaining source and shared checks were not evaluated.")
+    report.skip("RUNTIME", "Browser rendering, computed styles, image contrast, target bounds, focus order, accessible names, and the viewport/theme/state/text-scale matrix require runtime verification.")
+    report.skip("SOURCE", "External styles, unsupported selector intersections, inherited styles, generated markup, and omitted source files can affect the results.")
     return redact_report({
         "rules_version": RULES_VERSION,
-        "files_scanned": len(sources),
+        "files_scanned": budget.files_scanned,
         "min_severity": min_severity,
         "findings": sorted((item for item in report.findings if SEVERITY[item["severity"]] >= SEVERITY[min_severity]),
                            key=lambda item: (-SEVERITY[item["severity"]], item["file"], item["line"], item["code"], item["measured"])),
@@ -2439,7 +2958,11 @@ def scan(argument, min_severity="low", *, include_hidden=False):
 
 def markdown(report):
     def literal(value):
-        value = " ".join(str(value).split())
+        def escape(match):
+            point = ord(match[0])
+            return f"\\x{point:02x}" if point < 0x100 else f"\\u{point:04x}"
+
+        value = re.sub(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", escape, str(value))
         fence = "\x60" * (1 + max((len(run) for run in re.findall(r"\x60+", value)), default=0))
         return f"{fence} {value} {fence}"
 
@@ -2449,7 +2972,9 @@ def markdown(report):
     lines = ["# Prooflith UI audit", "",
              f"Rules version **{report['rules_version']}** | Files scanned **{report['files_scanned']}** | Minimum severity **{report['min_severity']}**",
              "", "## Findings", ""]
-    if not report["findings"]:
+    if any(item["code"] == "SCAN-BUDGET" for item in report["not_checked"]):
+        lines.append("Scan incomplete. Review **Not checked** for coverage gaps.")
+    elif not report["findings"]:
         lines.append("No findings at the selected severity.")
     for item in report["findings"]:
         marker = " | heuristic" if item.get("heuristic") else ""

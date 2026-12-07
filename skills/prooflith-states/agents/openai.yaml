@@ -3,4 +3,4 @@ interface:
   short_description: "Verify interface states across layouts"
   default_prompt: "Use $prooflith-states to check this interface across widths, themes, data states, and text scales."
 policy:
-  allow_implicit_invocation: true
+  allow_implicit_invocation: false

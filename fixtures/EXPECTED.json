@@ -1,5 +1,5 @@
 {
-  "rules_version": "1.0.4",
+  "rules_version": "1.0.5",
   "defects": [
     ["FOCUS", "high", "web/audit.css", 12, "outline: none"],
     ["FONT", "high", "web/index.html", 3, "Viewport declares user-scalable=no"],

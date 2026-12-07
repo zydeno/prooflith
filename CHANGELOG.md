@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.1
+
+### Security hardening
+
+- Bounded comment and tag parsing and CSS nesting, with per-file parser budgets and errors reported under **Not checked**.
+- Skipped hard-linked files, escaped control characters in Markdown, expanded credential redaction, and capped report conditions and reasons at 200 characters.
+- Added authorization requirements for project commands and external resources. Prooflith States now requires explicit invocation.
+- Updated the scanner rules version to 1.0.5.
+
 ## 1.0.0
 
 - Added the Prooflith Audit and Prooflith States skills.

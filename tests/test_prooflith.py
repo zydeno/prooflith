@@ -7,6 +7,7 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -421,7 +422,7 @@ class ReviewRegressionTests(unittest.TestCase):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("Compose is **not supported**", readme)
         manifest = json.loads((ROOT / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "1.0.0")
+        self.assertEqual(manifest["version"], "1.0.1")
 
 
 class PathTests(unittest.TestCase):
@@ -759,6 +760,244 @@ class ThirdReviewTests(unittest.TestCase):
         self.assertEqual(evidence[0]['file'], 'review.html')
         control = self.scan_web('.card{color:#000}', script="// document.body.dataset.theme = 'night';")
         self.assertEqual([item['code'] for item in control['findings']], ['DARK'])
+
+
+class SecurityHardeningTests(unittest.TestCase):
+    def scan_inputs(self, files, *, cli=False):
+        with tempfile.TemporaryDirectory(dir=ROOT / "tests") as directory:
+            for name, content in files.items():
+                (Path(directory) / name).write_text(content, encoding="utf-8", newline="")
+            if not cli:
+                return prooflith.scan(directory)
+            output, errors = io.StringIO(), io.StringIO()
+            with redirect_stdout(output), redirect_stderr(errors):
+                result = prooflith.main(["scan", directory, "--format", "json"])
+            self.assertEqual(result, 0)
+            self.assertEqual(errors.getvalue(), "")
+            return json.loads(output.getvalue())
+
+    def assert_file_deferred(self, report, file, reason, *, line=None):
+        entries = [item for item in report["not_checked"]
+                   if item.get("file") == file and reason in item["reason"]]
+        self.assertTrue(entries, report)
+        if line is not None:
+            self.assertEqual({item.get("line") for item in entries}, {line})
+        self.assertFalse(any(item["file"] == file for item in report["findings"]))
+
+    def test_unterminated_regions_and_tag_finish_within_three_seconds(self):
+        cases = (
+            ("bad.html", "<a {" * 16000, "Malformed tag"),
+            ("bad.html", "<!-- " * 16000 + "<img>", "Unterminated HTML comment"),
+            ("bad.html", "<style>" * 16000, "Unterminated <style> region"),
+            ("bad.css", "/* " * 16000 + "a{font-size:10px}", "Unterminated block comment"),
+            ("bad.scss", "/* " * 16000 + "a{font-size:10px}", "Unterminated block comment"),
+            ("bad.js", "/* " * 16000 + "document.body.dataset.theme = 'night';", "Unterminated block comment"),
+            ("bad.jsx", "{/* " * 16000 + "<img>", "Unterminated JSX comment"),
+            ("bad.html", "<script>/* document.body.dataset.theme = 'night';</script>", "Unterminated block comment"),
+            ("bad.html", "<style>/* a{font-size:10px}</style>", "Unterminated block comment"),
+        )
+        for file, text, reason in cases:
+            with self.subTest(file=file, reason=reason):
+                start = monotonic()
+                report = self.scan_inputs({file: text})
+                self.assertLess(monotonic() - start, 3)
+                self.assert_file_deferred(report, file, reason, line=1)
+
+    def test_comments_preserve_offsets_and_do_not_hide_closed_regions(self):
+        report = self.scan_inputs({
+            "page.html": '<!-- <img> -->\n<style>/* a{font-size:2px} */\n'
+                         'a[data-note="/*"] {font-size:10px}\n</style>\n<img>\n<!-- <img>',
+        })
+        self.assertEqual({(item["code"], item["line"]) for item in report["findings"]},
+                         {("FONT", 3), ("ALT", 5)})
+        self.assertTrue(any(item.get("line") == 6 and "Unterminated HTML comment" in item["reason"]
+                            for item in report["not_checked"]))
+
+    def test_file_budgets_are_reported(self):
+        with patch.object(prooflith, "MAX_PARSE_STEPS", 32):
+            report = self.scan_inputs({"many.html": "<img>" + "<p></p>" * 100, "ok.html": "<img>"})
+        self.assert_file_deferred(report, "many.html", "Per-file processing budget")
+        self.assertEqual([(item["file"], item["code"]) for item in report["findings"]], [("ok.html", "ALT")])
+        with patch.object(prooflith, "MAX_PARSE_SECONDS", 0):
+            report = self.scan_inputs({"slow.css": "a{font-size:10px}"})
+        self.assert_file_deferred(report, "slow.css", "Per-file processing budget")
+
+    def test_nested_selector_limits(self):
+        cases = (
+            ("a,b{" * 40 + "font-size:10px;" + "}" * 40, "selector length"),
+            ("a,b{" + "&,&{" * 9 + "font-size:10px;" + "}" * 10, "selector count"),
+            ("&&&&{" * 20 + "font-size:10px;" + "}" * 20, "selector length"),
+            ("@media all{" * 33 + "a{font-size:10px}" + "}" * 33, "nesting depth"),
+        )
+        for css, reason in cases:
+            with self.subTest(reason=reason):
+                start = monotonic()
+                report = self.scan_inputs({"nested.scss": css})
+                self.assertLess(monotonic() - start, 3)
+                self.assert_file_deferred(report, "nested.scss", reason)
+
+    def test_long_css_sections_are_deferred_with_locations(self):
+        long_value = " ".join(["1rem"] * 4000)
+        long_query = ", ".join(["(min-width: 20px)"] * 800)
+        cases = (
+            ("oversized.css", "\n.card { --scale: " + long_value + "; width: 900px }", "declaration length"),
+            ("oversized.css", '\n.card { --label: "' + "\u00e9" * 4200 + '" }', "declaration length"),
+            ("oversized.css", "\n@media " + long_query + " { .card { width: 900px } }", "at-rule prelude length"),
+            ("oversized.css", '\n@import "' + "a" * 8000 + '";', "at-rule prelude length"),
+            ("oversized.jsx", '\n<div style={{width: "' + long_value + '"}} />', "inline style length"),
+        )
+        for file, content, reason in cases:
+            with self.subTest(file=file, reason=reason):
+                start = monotonic()
+                report = self.scan_inputs({file: content, "valid.html": "<img>"})
+                self.assertLess(monotonic() - start, 5)
+                self.assert_file_deferred(report, file, reason, line=2)
+                self.assertEqual([(item["file"], item["code"]) for item in report["findings"]], [("valid.html", "ALT")])
+
+    def test_css_whitespace_is_accepted_within_limits(self):
+        padding = " " * 3000
+        css = (f'\n@media screen{padding}and (min-width: 768px) or print {{ .card {{\n'
+               f'  WIDTH : calc(1599px{padding}+ 1px);\n'
+               '} }\n'
+               f'.note {{ font-size: var(--regular,{padding}10px) !\\69mportant; '
+               'font-size: 16px !important\\ ; }')
+        start = monotonic()
+        report = self.scan_inputs({"style.css": css, "page.html": '<div class="card"></div>'})
+        self.assertLess(monotonic() - start, 5)
+        overflow = [item["measured"] for item in report["findings"] if item["code"] == "OVERFLOW"]
+        self.assertEqual(overflow, ["Fixed width 1600px; viewport 768px"])
+        self.assertEqual([item["line"] for item in report["findings"] if item["code"] == "FONT"], [5])
+
+    def test_indexed_cross_file_checks_finish_within_five_seconds(self):
+        count = 1600
+        css = "".join(f'#panel-{i} > button.action-{i}:focus {{ outline: none }}\n'
+                      f'#panel-{i} > button.action-{i} {{ width: 1500px }}\n' for i in range(count))
+        page = "".join(f'<section id="panel-{i}"><button class="action-{i}">Open</button></section>\n'
+                       for i in range(count))
+        start = monotonic()
+        report = self.scan_inputs({"style.css": css, "page.html": page})
+        self.assertLess(monotonic() - start, 5)
+        self.assertEqual(sum(item["code"] == "FOCUS" for item in report["findings"]), count)
+        self.assertEqual(sum(item["code"] == "OVERFLOW" for item in report["findings"]), count)
+        self.assertFalse(any("budget exceeded" in item["reason"] for item in report["not_checked"]))
+
+    def test_budget_exhaustion_inside_shared_analysis_is_not_checked(self):
+        matches = prooflith.ElementIndex.matches_parts
+        for limit in ("time", "steps"):
+            with self.subTest(limit=limit):
+                entered = False
+
+                def exhaust(index, parts, node):
+                    nonlocal entered
+                    entered = True
+                    if limit == "time":
+                        index.budget.deadline = 0
+                    else:
+                        index.budget.remaining = 0
+                    return matches(index, parts, node)
+
+                start = monotonic()
+                with patch.object(prooflith.ElementIndex, "matches_parts", exhaust):
+                    report = self.scan_inputs({"style.css": '.card { width: 900px }',
+                                               "page.html": '<img><div class="card"></div>'}, cli=True)
+                self.assertLess(monotonic() - start, 5)
+                self.assertTrue(entered)
+                self.assertTrue(any(item["code"] == "SCAN-BUDGET" for item in report["not_checked"]))
+                self.assertEqual({item["file"] for item in report["not_checked"] if "Shared checks for this file" in item["reason"]},
+                                 {"style.css", "page.html"})
+                self.assertEqual([item["code"] for item in report["findings"]], ["ALT"])
+                markdown = prooflith.markdown(report)
+                self.assertIn("Scan incomplete.", markdown)
+                self.assertNotIn("PASS", markdown)
+
+    def test_budget_applies_before_file_analysis(self):
+        for limit in ("MAX_SCAN_STEPS", "MAX_SCAN_SECONDS"):
+            with self.subTest(limit=limit), patch.object(prooflith, limit, 0):
+                report = self.scan_inputs({"page.html": "<img>"})
+                self.assertEqual(report["files_scanned"], 0)
+                self.assertEqual(report["findings"], [])
+                self.assertTrue(any("Whole-scan processing budget exceeded" in item["reason"]
+                                    for item in report["not_checked"]))
+
+    def test_malformed_attribute_and_unexpected_error_are_isolated(self):
+        parse = prooflith.parse_elements
+
+        def sometimes_fails(source, text):
+            if source.file == "unexpected.html":
+                raise TypeError("private parser state")
+            return parse(source, text)
+
+        with patch.object(prooflith, "parse_elements", side_effect=sometimes_fails):
+            report = self.scan_inputs({"broken.html": "<p>ok</p>\n<a } x=>{ >",
+                                       "unexpected.html": "<img>", "valid.html": "<img>"}, cli=True)
+        self.assert_file_deferred(report, "broken.html", "Malformed attribute value", line=2)
+        self.assert_file_deferred(report, "unexpected.html", "unexpected error")
+        self.assertNotIn("private parser state", json.dumps(report))
+        self.assertEqual([(item["file"], item["code"]) for item in report["findings"]], [("valid.html", "ALT")])
+
+    def test_markdown_escapes_control_characters_in_findings_and_paths(self):
+        controls = [*range(0x20), *range(0x7f, 0xa0), *range(0x202a, 0x202f), *range(0x2066, 0x206a)]
+        raw = "".join(map(chr, controls))
+        file = "style\x85\u202e`.css"
+        report = self.scan_inputs({file: f'a[data-note="{raw}"] {{font-size:10px}}',
+                                   "credentials\u2069.css": ""})
+        self.assertTrue(any(raw in item["condition"] for item in report["findings"]))
+        rendered = prooflith.markdown(report)
+        for point in controls:
+            with self.subTest(point=point):
+                expected = f"\\x{point:02x}" if point < 0x100 else f"\\u{point:04x}"
+                self.assertIn(expected, rendered)
+                if point != 10:  # Markdown itself uses line feeds.
+                    self.assertNotIn(chr(point), rendered)
+        self.assertIn("style\\x85\\u202e`.css", rendered)
+        self.assertIn("credentials\\u2069.css", rendered)
+
+    def test_hard_link_is_skipped_before_opening(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "tests") as directory:
+            parent = Path(directory)
+            root = parent / "scan"
+            root.mkdir()
+            outside = parent / "outside.css"
+            outside.write_text("a{font-size:10px}", encoding="utf-8")
+            os.link(outside, root / "linked.css")
+            with patch.object(Path, "open") as opened:
+                report = prooflith.scan(root)
+            opened.assert_not_called()
+        self.assertEqual(report["files_scanned"], 0)
+        self.assert_file_deferred(report, "linked.css", "multiple hard links")
+
+    def test_additional_credential_formats_are_redacted(self):
+        suffix = "SYNTHETIC_0123456789"
+        samples = {
+            **{name + suffix: "[REDACTED]" for name in
+               ("sk_live_", "rk_live_", "sk_test_", "glpat-", "npm_", "ya29.", "ghs_", "ghr_", "ghu_")},
+            f"https://hooks.slack.com/services/TEST/TEST/{suffix}": "[REDACTED]",
+            f"SG.{suffix}.{suffix}": "[REDACTED]",
+            "AccountKey=dGVzdA==;EndpointSuffix=example": "AccountKey=[REDACTED];EndpointSuffix=example",
+        }
+        for sample, expected in samples.items():
+            with self.subTest(sample=sample):
+                self.assertEqual(prooflith.redact(sample), expected)
+
+    def test_report_excerpts_are_redacted_before_truncation(self):
+        token = "ghu_" + "Z" * 100
+        css = '.card[data-note="' + "a" * 145 + token + " " + "b" * 200 + '"]'
+        css += '{font-size:10px;color:#777;background-image:url(bg.png)}'
+        report = self.scan_inputs({"style.css": css}, cli=True)
+        condition = next(item["condition"] for item in report["findings"] if item["code"] == "FONT")
+        reason = next(item["reason"] for item in report["not_checked"] if item["code"] == "CONTRAST")
+        self.assertEqual(len(condition), 200)
+        self.assertEqual(len(reason), 200)
+        self.assertIn("[REDACTED]", condition)
+        self.assertNotIn("ghu_", json.dumps(report))
+        self.assertNotIn("ghu_", prooflith.markdown(report))
+
+    def test_oversized_report_field_is_redacted_under_five_seconds(self):
+        value = "synthetic note " * 30000 + "ghu_SYNTHETIC_012345"
+        start = monotonic()
+        report = prooflith.redact_report({"condition": value})
+        self.assertLess(monotonic() - start, 5)
+        self.assertEqual(report["condition"], "[REDACTED]")
 
 
 if __name__ == "__main__":

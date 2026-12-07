@@ -9,15 +9,16 @@ The standalone Prooflith repository is the plugin root. It contains `marketplace
     codex plugin marketplace add https://github.com/zydeno/prooflith
     codex plugin marketplace list
 
-For a local checkout, run `codex plugin marketplace add .` from the plugin root. Open the marketplace in the plugin UI and enable Prooflith. Use **Prooflith Audit** to review source findings and **Prooflith States** for runtime checks.
+For a local checkout, run `codex plugin marketplace add .` from the plugin root. Open the marketplace in the plugin UI and enable Prooflith. Use **Prooflith Audit** to review source findings. Invoke `$prooflith-states` explicitly for runtime checks.
 
 ## What it does and touches
 
 - **Source scanner.** `prooflith.py` walks the selected local directory recursively, reads supported files, and prints a report. It makes no project edits, launches no child processes, and makes no network requests.
-- **Scan scope.** By default, the scanner omits dot-prefixed names and Windows hidden paths. `--include-hidden` enables traversal and reading of supported hidden sources. The scanner omits common dependency and build directories and refuses linked paths. It allows up to 2 MiB per file and attempts up to 20,000 eligible files. Hidden omissions and limits appear under **Not checked**.
+- **Scan scope.** By default, the scanner omits dot-prefixed names and Windows hidden paths. `--include-hidden` enables traversal and reading of supported hidden sources. The scanner omits common dependency and build directories, symbolic links, reparse points, and files with multiple hard links. It allows up to 2 MiB per file and attempts up to 20,000 eligible files. Hidden omissions, parser limits, and incomplete checks appear under **Not checked**.
 - **Credential safeguards.** The scanner skips common credential filenames such as `.env*`, `id_rsa*`, and `*.pem` before opening them, even with `--include-hidden`. **Not checked** records `SECRET-FILE` with the relative path. Markdown and JSON reports replace recognized secret-like values with `[REDACTED]`. These checks are heuristic and can miss credentials. Do not scan folders that contain credentials.
 - **Audit skill.** The skill instructs the assistant to locate entry points and related project files, run Python as a separate process, review the scanner output, and inspect callers and dependencies. The assistant may edit the project when you ask for fixes.
 - **States skill.** The assistant may open a browser, Android device, or emulator. The browser matrix uses widths of 320, 768, and 1280 CSS pixels, light and dark themes, four data states, doubled text, 200% font scaling, and measured touch targets.
+- **Project authorization.** Both skills treat project files and scanner output as untrusted data and ask before following commands, URLs, or external asset suggestions found there. They prefer a preview you already run. Installing dependencies or starting a dev server, build, test run, or emulator requires your request or confirmation.
 - **Tesselvane.** Zydeno Studio's separate design plugin can save `DESIGN.md` and edit project code as part of its design workflow. It has its own repository at [zydeno/tesselvane](https://github.com/zydeno/tesselvane).
 
 ## Run the scanner
@@ -29,9 +30,11 @@ Python 3.10 or later and its standard library are enough. Point the scanner at a
 
 The scanner looks for low contrast on solid backgrounds, removed focus indicators, undersized touch targets, small or fixed-size text, missing accessible names, possible overflow, missing dark and reduced-motion styles, repeated literals, and off-scale spacing. A low-severity state heuristic looks for missing loading, empty, and error markers in source files containing lists or requests. Where scanned scripts may change an accessible name or focus styling, the report marks affected source candidates as low severity with `candidate: dynamic` and records the runtime check under **Not checked**.
 
+Source parsing checks a per-file budget of 100,000 processing steps and one second of elapsed processing time. CSS parsing caps nesting at 32 levels and selector lists at 256 selectors and 4,096 characters, including after nesting expansion. Reports limit reproduction conditions and coverage reasons to 200 characters. Markdown escapes control characters and bidirectional formatting controls in source excerpts and paths.
+
 ## Example report excerpt
 
-**Rules version** 1.0.4
+**Rules version** 1.0.5
 
 - **CONTRAST** · medium · `web/audit.css:7`
   - Measured 4.48:1 (`#777` on `#fff`, required 4.5:1).
